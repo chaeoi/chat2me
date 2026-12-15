@@ -166,14 +166,18 @@ resolve_asr_model() {
   case "$VOICE_ASR_ENGINE" in
     sensevoice)
       VOICE_ASR_ENGINE="sensevoice"
-      VOICE_ASR_MODEL="${VOICE_ASR_MODEL:-sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09}"
+      VOICE_ASR_MODEL="${VOICE_ASR_MODEL:-sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17}"
       case "$VOICE_ASR_MODEL" in
+        sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17)
+          ASR_MODEL_URL="${ASR_MODEL_URL:-https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/${VOICE_ASR_MODEL}.tar.bz2}"
+          ASR_MODEL_SHA256="${ASR_MODEL_SHA256:-7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e}"
+          ;;
         sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09)
-          ASR_MODEL_URL="${ASR_MODEL_URL:-}"
+          ASR_MODEL_URL="${ASR_MODEL_URL:-https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/${VOICE_ASR_MODEL}.tar.bz2}"
           ASR_MODEL_SHA256="${ASR_MODEL_SHA256:-7305f7905bfcf77fa0b39388a313f3da35c68d971661a65475b56fb2162c8e63}"
           ;;
         *)
-          known_value_error "VOICE_ASR_MODEL" "$VOICE_ASR_MODEL" "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09"
+          known_value_error "VOICE_ASR_MODEL" "$VOICE_ASR_MODEL" "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17, sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09"
           ;;
       esac
       ;;

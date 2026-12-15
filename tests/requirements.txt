@@ -1,2 +1,4 @@
 -r ../services/core/requirements.txt
 pytest>=8,<10
+numpy>=1.24
+python-multipart==0.0.20

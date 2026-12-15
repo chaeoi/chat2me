@@ -14,7 +14,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 # app.common loads runtime.env at import time.
-from app.common import env_float, env_int, env_value, log
+from app.common import ServiceHTTP, env_float, env_int, env_value, log
 
 LOCAL_LLM_PROVIDERS = {"ollama", "local"}
 ONLINE_LLM_PROVIDERS = {"online"}
@@ -60,6 +60,9 @@ INTENT_TEMPERATURE = env_float("INTENT_TEMPERATURE", default=0)
 INTENT_TIMEOUT_SECONDS = env_float("INTENT_TIMEOUT_SECONDS", default=15)
 EMPTY_ANSWER_RESPONSE = env_value("EMPTY_ANSWER_RESPONSE")
 SYSTEM_PROMPT = os.getenv("LLM_SYSTEM_PROMPT", "").strip()
+
+
+HTTP = ServiceHTTP()
 
 
 class ChatRequest(BaseModel):
@@ -311,9 +314,8 @@ async def call_ollama_with_options(
     if OLLAMA_KEEP_ALIVE:
         payload["keep_alive"] = OLLAMA_KEEP_ALIVE
     timeout = httpx.Timeout(connect=LLM_CONNECT_TIMEOUT_SECONDS, read=timeout_seconds, write=10.0, pool=5.0)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(f"{OLLAMA_BASE_URL}/api/chat", json=payload)
-        response.raise_for_status()
+    response = await HTTP.request("POST", f"{OLLAMA_BASE_URL}/api/chat", json=payload, timeout=timeout)
+    response.raise_for_status()
     data = response.json()
     message_data = data.get("message") or {}
     answer = message_data.get("content") or data.get("response") or ""
@@ -373,9 +375,8 @@ async def call_online_llm(message: str, system_prompt: str | None = None) -> str
     if LLM_MAX_TOKENS_FIELD:
         payload[LLM_MAX_TOKENS_FIELD] = LLM_MAX_TOKENS
     timeout = httpx.Timeout(connect=LLM_CONNECT_TIMEOUT_SECONDS, read=LLM_TIMEOUT_SECONDS, write=10.0, pool=5.0)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(online_completion_url(), headers=online_headers(), json=payload)
-        response.raise_for_status()
+    response = await HTTP.request("POST", online_completion_url(), headers=online_headers(), json=payload, timeout=timeout)
+    response.raise_for_status()
     return strip_thinking(extract_online_answer(response_json(response)))
 
 
@@ -419,9 +420,8 @@ async def call_llm(
 
 async def check_ollama_health() -> str:
     try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            response = await client.get(f"{OLLAMA_BASE_URL}/api/tags")
-            return "ok" if response.is_success else f"http_{response.status_code}"
+        response = await HTTP.request("GET", f"{OLLAMA_BASE_URL}/api/tags", timeout=3.0)
+        return "ok" if response.is_success else f"http_{response.status_code}"
     except httpx.HTTPError:
         return "unreachable"
 
@@ -433,10 +433,9 @@ async def probe_online_health() -> LLMReachability:
         return LLMReachability(online=False, status=f"config_error:{exc}", checked_at=time.time())
 
     try:
-        async with httpx.AsyncClient(timeout=LLM_REACHABILITY_TIMEOUT_SECONDS) as client:
-            response = await client.get(f"{base_url}{MODELS_PATH}", headers=online_headers())
-            status = "ok" if response.is_success else f"http_{response.status_code}"
-            return LLMReachability(online=response.is_success, status=status, checked_at=time.time())
+        response = await HTTP.request("GET", f"{base_url}{MODELS_PATH}", headers=online_headers(), timeout=LLM_REACHABILITY_TIMEOUT_SECONDS)
+        status = "ok" if response.is_success else f"http_{response.status_code}"
+        return LLMReachability(online=response.is_success, status=status, checked_at=time.time())
     except httpx.HTTPError:
         return LLMReachability(online=False, status="unreachable", checked_at=time.time())
 
@@ -473,11 +472,12 @@ async def stop_online_reachability_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await start_online_reachability_loop()
-    try:
-        yield
-    finally:
-        await stop_online_reachability_loop()
+    async with HTTP:
+        await start_online_reachability_loop()
+        try:
+            yield
+        finally:
+            await stop_online_reachability_loop()
 
 
 app = FastAPI(title="Chat2Me LLM", version=os.getenv("APP_VERSION", "dev"), lifespan=lifespan)
@@ -565,6 +565,38 @@ async def chat(request: ChatRequest) -> ChatResponse:
         fallback=result.fallback,
         online_status=result.online_status,
     )
+
+
+class DialogueRequest(IntentRequest):
+    choices: list[str] = Field(max_length=128)
+
+
+@app.post("/dialogue", response_model=IntentResponse)
+async def dialogue(request: DialogueRequest) -> IntentResponse:
+    if not provider_is_local():
+        raise HTTPException(status_code=409, detail="Local dialogue disabled")
+    started = time.perf_counter()
+    model = require_local_model()
+    schema = {
+        "type": "object",
+        "properties": {
+            "route": {"type": "string", "enum": ["chat", "direction", "session_end", "blocked", *request.choices]},
+            "tone": {"type": "string", "enum": ["neutral", "happy", "curious", "gentle", "surprised"]},
+            "answer": {"type": "string"},
+        },
+        "required": ["route", "tone", "answer"],
+        "additionalProperties": False,
+    }
+    try:
+        content = await call_ollama_with_options(
+            request.message, model, request.system_prompt, temperature=LLM_TEMPERATURE,
+            top_p=LLM_TOP_P, max_tokens=LLM_MAX_TOKENS, num_ctx=OLLAMA_NUM_CTX,
+            timeout_seconds=LLM_TIMEOUT_SECONDS, response_format=schema,
+        )
+    except (httpx.HTTPError, LLMResponseError) as exc:
+        raise HTTPException(status_code=502, detail="Local dialogue failed") from exc
+    return IntentResponse(content=content, route="local", model=model,
+                          latency_ms=int((time.perf_counter() - started) * 1000))
 
 
 @app.post("/intent", response_model=IntentResponse)

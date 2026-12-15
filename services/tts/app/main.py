@@ -27,11 +27,9 @@ LOCAL_TTS_MODEL = "MeloTTS-Chinese"
 CONFIGURED_TTS_ENGINE = voice.VOICE_TTS_ENGINE
 CONFIGURED_TTS_MODEL = voice.VOICE_TTS_MODEL
 
-TTS_REACHABILITY_INTERVAL_SECONDS = env_float("TTS_REACHABILITY_INTERVAL_SECONDS", 5.0)
-TTS_REACHABILITY_TIMEOUT_SECONDS = env_float("TTS_REACHABILITY_TIMEOUT_SECONDS", 3.0)
+TTS_REACHABILITY_TIMEOUT_SECONDS = env_float("TTS_REACHABILITY_TIMEOUT_SECONDS", 12.0)
 TTS_ONLINE_SYNTHESIS_TIMEOUT_SECONDS = env_float("TTS_ONLINE_SYNTHESIS_TIMEOUT_SECONDS", 8.0)
-TTS_ONLINE_FAILURE_COOLDOWN_SECONDS = env_float("TTS_ONLINE_FAILURE_COOLDOWN_SECONDS", 30.0)
-TTS_ONLINE_RECENT_SUCCESS_GRACE_SECONDS = env_float("TTS_ONLINE_RECENT_SUCCESS_GRACE_SECONDS", 30.0)
+TTS_ONLINE_FAILURE_COOLDOWN_SECONDS = env_float("TTS_ONLINE_FAILURE_COOLDOWN_SECONDS", 15.0)
 TTS_LOCAL_SYNTHESIS_TIMEOUT_SECONDS = env_float("TTS_LOCAL_SYNTHESIS_TIMEOUT_SECONDS", 20.0)
 TTS_LOCAL_LOCK_TIMEOUT_SECONDS = env_float("TTS_LOCAL_LOCK_TIMEOUT_SECONDS", 5.0)
 TTS_NORMALIZE_ENABLED = env_bool("TTS_NORMALIZE_ENABLED", True)
@@ -79,7 +77,7 @@ class ReachabilityResponse(BaseModel):
 
 ONLINE_REACHABILITY = Reachability(online=False, status="not_checked")
 ONLINE_DISABLED_UNTIL = 0.0
-ONLINE_LAST_SUCCESS_AT = 0.0
+ONLINE_RETRY = asyncio.Event()
 ONLINE_REACHABILITY_TASK: asyncio.Task[None] | None = None
 LOCAL_VOICE: voice.TextToSpeech | None = None
 ONLINE_VOICE: voice.TextToSpeech | None = None
@@ -115,22 +113,11 @@ def online_state_snapshot() -> tuple[Reachability, float]:
         return ONLINE_REACHABILITY, cooldown_remaining
 
 
-def publish_online_reachability(result: Reachability) -> None:
-    global ONLINE_REACHABILITY, ONLINE_DISABLED_UNTIL, ONLINE_LAST_SUCCESS_AT
-    with ONLINE_STATE_LOCK:
-        now = time.monotonic()
-        if result.online and ONLINE_DISABLED_UNTIL > time.monotonic():
-            return
-        if not result.online and now - ONLINE_LAST_SUCCESS_AT < max(0.0, TTS_ONLINE_RECENT_SUCCESS_GRACE_SECONDS):
-            return
-        ONLINE_REACHABILITY = result
-        if result.online:
-            ONLINE_DISABLED_UNTIL = 0.0
-            ONLINE_LAST_SUCCESS_AT = now
-
-
 def mark_online_success() -> None:
-    publish_online_reachability(Reachability(online=True, status="ok", checked_at=time.time()))
+    global ONLINE_REACHABILITY, ONLINE_DISABLED_UNTIL
+    with ONLINE_STATE_LOCK:
+        ONLINE_REACHABILITY = Reachability(online=True, status="ok", checked_at=time.time())
+        ONLINE_DISABLED_UNTIL = 0.0
 
 
 def disable_online_temporarily(status: str, exc: Exception | None = None) -> None:
@@ -139,8 +126,12 @@ def disable_online_temporarily(status: str, exc: Exception | None = None) -> Non
     with ONLINE_STATE_LOCK:
         ONLINE_DISABLED_UNTIL = time.monotonic() + cooldown
         ONLINE_REACHABILITY = Reachability(online=False, status=status, checked_at=time.time())
-    detail = f": {exc}" if exc is not None else ""
-    log(f"online TTS disabled for {cooldown:.1f}s after {status}{detail}", level="warning")
+    ONLINE_RETRY.set()
+    # WebSocket exceptions include a signed URL. Only log the class and HTTP status.
+    detail = type(exc).__name__ if exc else ""
+    if getattr(exc, "status", None):
+        detail += f" HTTP {exc.status}"
+    log(f"online TTS disabled for {cooldown:.1f}s after {status} {detail}", level="warning")
 
 
 def online_available() -> bool:
@@ -176,7 +167,7 @@ def create_local_voice() -> voice.TextToSpeech:
     model = local_model()
     with_tts_env(engine, model)
     tts_voice = voice.create_tts()
-    voice.preload_tts_cache(tts_voice, voice.WAKE_RESPONSE, voice.SESSION_END_RESPONSE, voice.SESSION_IDLE_RESPONSE)
+    voice.preload_tts_cache(tts_voice, voice.WAKE_RESPONSE, "好的", voice.SESSION_END_RESPONSE, voice.SESSION_IDLE_RESPONSE)
     voice.warmup_tts(tts_voice)
     log(f"local TTS ready: engine={engine} model={model} sample_rate={tts_voice.config.sample_rate}")
     return tts_voice
@@ -236,8 +227,14 @@ def normalize_pcm_loudness(pcm: bytes) -> bytes:
 
 def synthesize_wav(tts_voice: voice.TextToSpeech, text: str) -> bytes:
     pcm = b"".join(chunk for chunk in tts_voice.synthesize_pcm(text) if chunk)
+    if not pcm:
+        raise RuntimeError("TTS produced empty audio")
     pcm = normalize_pcm_loudness(pcm)
     return pcm_to_wav(pcm, int(tts_voice.config.sample_rate))
+
+
+class SynthesisBusy(RuntimeError):
+    pass
 
 
 def synthesize_wav_locked(
@@ -252,7 +249,7 @@ def synthesize_wav_locked(
     else:
         acquired = lock.acquire(timeout=lock_timeout_seconds)
     if not acquired:
-        raise RuntimeError(f"{name} TTS is busy")
+        raise SynthesisBusy(f"{name} TTS is busy")
     try:
         return synthesize_wav(tts_voice, text)
     finally:
@@ -280,32 +277,38 @@ async def run_blocking_synthesis(
     return await asyncio.wait_for(future, timeout=max(0.1, timeout_seconds))
 
 
-async def probe_online() -> Reachability:
-    if not online_enabled():
-        return Reachability(online=False, status="online_engine_disabled", checked_at=time.time())
+async def prime_online_voice() -> bool:
+    global ONLINE_VOICE
+    if ONLINE_VOICE is None:
+        return False
+    # A successful voice listing or a cached clip cannot verify the WebSocket.
+    # A fresh cache lets one real synthesis also warm the wake response.
+    raw = getattr(ONLINE_VOICE, "voice", ONLINE_VOICE)
+    candidate = voice.wrap_tts(raw) if isinstance(ONLINE_VOICE, voice.CachedTextToSpeech) else raw
     try:
-        import edge_tts
-
-        await asyncio.wait_for(
-            edge_tts.list_voices(proxy=voice.EDGE_TTS_PROXY),
-            timeout=TTS_REACHABILITY_TIMEOUT_SECONDS,
-        )
-        return Reachability(online=True, status="ok", checked_at=time.time())
-    except asyncio.TimeoutError:
-        return Reachability(online=False, status="timeout", checked_at=time.time())
-    except Exception:
-        return Reachability(online=False, status="unreachable", checked_at=time.time())
+        await run_blocking_synthesis(candidate, voice.WAKE_RESPONSE or "我在", ONLINE_TTS_LOCK,
+                                     "online", 0.0, TTS_REACHABILITY_TIMEOUT_SECONDS)
+    except Exception as exc:
+        disable_online_temporarily("online_probe_failed", exc)
+        return False
+    ONLINE_VOICE = candidate
+    mark_online_success()
+    log("EdgeTTS synthesis verified, online voice ready")
+    return True
 
 
 async def reachability_loop() -> None:
-    interval = max(0.5, TTS_REACHABILITY_INTERVAL_SECONDS)
+    # While online, real requests report failures. No periodic voice-list
+    # downloads or additional network round trips on the wake path.
     while True:
-        _, cooldown_remaining = online_state_snapshot()
-        if cooldown_remaining > 0:
-            await asyncio.sleep(min(interval, cooldown_remaining))
-            continue
-        publish_online_reachability(await probe_online())
-        await asyncio.sleep(interval)
+        if online_available():
+            await ONLINE_RETRY.wait()
+        ONLINE_RETRY.clear()
+        _, remaining = online_state_snapshot()
+        if remaining > 0:
+            await asyncio.sleep(remaining)
+        if not await prime_online_voice():
+            await asyncio.sleep(0.5)  # bound retries even if cooldown is disabled
 
 
 async def startup() -> None:
@@ -314,7 +317,6 @@ async def startup() -> None:
     LOCAL_VOICE = create_local_voice()
     if online_enabled():
         ONLINE_VOICE = create_online_voice()
-        publish_online_reachability(await probe_online())
         ONLINE_REACHABILITY_TASK = asyncio.create_task(reachability_loop())
 
 
@@ -395,6 +397,9 @@ async def speak(request: SpeakRequest) -> Response:
                     "X-Chat2Me-Online-Status": reachability.status,
                 },
             )
+        except SynthesisBusy:
+            # One request may hold the engine while a second arrives.
+            fallback_reason = "online_busy"
         except asyncio.TimeoutError as exc:
             fallback_reason = "online_timeout"
             disable_online_temporarily(fallback_reason, exc)

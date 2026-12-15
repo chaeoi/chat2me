@@ -109,38 +109,50 @@ OLLAMA_LOG_FILE="/app/log/$VOICE_ROLE.log"
 mkdir -p "$(dirname "$OLLAMA_LOG_FILE")"
 : "${OLLAMA_MODEL:?OLLAMA_MODEL must be set in runtime.env}"
 
-model_ok() {
-  check_target_model="$1"
-  /bin/ollama show "$check_target_model" >/dev/null 2>&1 \
-    && /bin/ollama run "$check_target_model" "只回答OK" >/dev/null 2>&1
+warm_model() {
+  python3 - "$1" "$2" <<'PYTHON'
+import json
+import os
+import sys
+import urllib.request
+
+payload = {
+    "model": sys.argv[1],
+    "messages": [{"role": "user", "content": "只回答OK"}],
+    "options": {
+        "num_ctx": int(sys.argv[2]),
+        "num_predict": 3,
+        "num_thread": int(os.getenv("OLLAMA_NUM_THREAD", "8")),
+    },
+    "stream": False,
+    "think": False,
+    "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE") or "30m",
+}
+request = urllib.request.Request("http://127.0.0.1:11434/api/chat", json.dumps(payload).encode(),
+                                 {"Content-Type": "application/json"})
+with urllib.request.urlopen(request, timeout=120) as response:
+    if not json.load(response).get("done"):
+        raise SystemExit("incomplete warmup")
+PYTHON
 }
 
 ensure_model_ready() {
-  ensure_target_model="$1"
-  label="$2"
-
-  echo "[llm] validating $label: $ensure_target_model"
-  if model_ok "$ensure_target_model"; then
-    echo "$ensure_target_model is ready"
-    return 0
+  if ! /bin/ollama show "$1" >/dev/null 2>&1; then
+    until pull_model_with_progress "$1"; do
+      echo "[llm] retrying download of $1"
+      sleep 5
+    done
   fi
-
-  echo "$ensure_target_model is missing or invalid; re-downloading"
-  /bin/ollama rm "$ensure_target_model" >/dev/null 2>&1 || true
-
-  until pull_model_with_progress "$ensure_target_model"; do
-    echo "Retrying Ollama model pull: $ensure_target_model"
-    sleep 30
+  until warm_model "$1" "$2"; do
+    echo "[llm] failed to warm $1, keeping existing weights and retrying" >&2
+    sleep 15
   done
-
-  echo "[llm] validating model after download: $ensure_target_model"
-  if model_ok "$ensure_target_model"; then
-    echo "$ensure_target_model is ready"
-  else
-    echo "$ensure_target_model was downloaded but failed runtime validation" >&2
-    print_ollama_log_tail
-  fi
+  echo "[llm] $1 ready (context $2)"
 }
+
+# Bound the server default too, including CLI requests without explicit options.
+export OLLAMA_CONTEXT_LENGTH="${OLLAMA_NUM_CTX:-4096}"
+export OLLAMA_NUM_PARALLEL="${OLLAMA_NUM_PARALLEL:-1}"
 
 OLLAMA_LOG_PIPE="/tmp/ollama-log.$$"
 rm -f "$OLLAMA_LOG_PIPE"
@@ -161,13 +173,13 @@ until /bin/ollama list >/dev/null 2>&1; do
 done
 
 (
-  ensure_model_ready "$OLLAMA_MODEL" "local chat model"
+  ensure_model_ready "$OLLAMA_MODEL" "$OLLAMA_CONTEXT_LENGTH"
 
   if [ -n "${INTENT_MODEL:-}" ]; then
     if [ "$INTENT_MODEL" = "$OLLAMA_MODEL" ]; then
       echo "[llm] local intent model matches local chat model: $INTENT_MODEL"
     else
-      ensure_model_ready "$INTENT_MODEL" "local intent model"
+      ensure_model_ready "$INTENT_MODEL" "${INTENT_NUM_CTX:-$OLLAMA_CONTEXT_LENGTH}"
     fi
   fi
 ) &

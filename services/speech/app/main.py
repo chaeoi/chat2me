@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 import sounddevice as sd
@@ -64,7 +64,8 @@ SPEECH_DIAGNOSTIC_MAX_AUDIO_BYTES = int(os.getenv("SPEECH_DIAGNOSTIC_MAX_AUDIO_B
 SPEECH_DIAGNOSTIC_TIMEOUT_SECONDS = float(os.getenv("SPEECH_DIAGNOSTIC_TIMEOUT_SECONDS", "180").strip() or "180")
 
 
-STATE_LOCK = threading.Lock()
+STATE_LOCK = threading.RLock()
+STATE_CHANGED = threading.Condition(STATE_LOCK)
 AUDIO_INPUT_LOCK = threading.RLock()
 _UNSET = object()
 CURRENT_STATE: dict[str, object] = {
@@ -91,14 +92,10 @@ class SpeechState(DisplayClient):
     def enabled(self) -> bool:
         return True
 
-    def set_state(self, state: str, text: str = "", expression: str | None = None) -> None:
+    def set_state(self, state: str, text: str = "", expression: str | None = None, levels: str = "") -> None:
         text = text[:DISPLAY_TEXT_MAX_CHARS]
-        update_speech_state(
-            state=state,
-            text=text,
-            expression=expression,
-            direction=direction_status(self.audio_source),
-        )
+        update_speech_state(state=state, text=text, expression=expression, levels=levels, force_seq=True)
+
 
 class WakeHandler(BaseHTTPRequestHandler):
     recognizer = None
@@ -117,7 +114,13 @@ class WakeHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "busy": WakeHandler.busy_lock.locked()})
             return
         if path == "/state":
-            self._send_json(update_speech_state(direction=direction_status(WakeHandler.audio_source)))
+            query = parse_qs(urlparse(self.path).query)
+            if "after" in query:
+                with STATE_CHANGED:
+                    STATE_CHANGED.wait_for(lambda: str(CURRENT_STATE["seq"]) != query["after"][0], timeout=0.65)
+                self._send_json(current_state())
+            else:
+                self._send_json(update_speech_state(direction=direction_status(WakeHandler.audio_source)))
             return
         self.send_response(404)
         self.end_headers()
@@ -418,6 +421,7 @@ def update_speech_state(
     expression: str | None | object = _UNSET,
     direction: dict[str, object] | None = None,
     force_seq: bool = False,
+    levels: str | None = None,
 ) -> dict[str, object]:
     with STATE_LOCK:
         changed = force_seq
@@ -430,6 +434,9 @@ def update_speech_state(
         if expression is not _UNSET and CURRENT_STATE["expression"] != expression:
             CURRENT_STATE["expression"] = expression
             changed = True
+        if levels is not None and CURRENT_STATE.get("levels") != levels:
+            CURRENT_STATE["levels"] = levels
+            changed = True
         if direction is not None:
             normalized = normalize_direction(direction)
             old_direction = CURRENT_STATE.get("direction") or {}
@@ -439,6 +446,7 @@ def update_speech_state(
         if changed:
             CURRENT_STATE["seq"] = int(CURRENT_STATE["seq"]) + 1
             CURRENT_STATE["changed_at"] = time.time()
+            STATE_CHANGED.notify_all()
         payload = dict(CURRENT_STATE)
         payload["direction"] = dict(CURRENT_STATE.get("direction") or {})
         return payload
@@ -606,6 +614,7 @@ def run_session(recognizer, voice, display: SpeechState, beep_path: Path, audio_
         speak_pausing_input(audio, WAKE_RESPONSE, voice, display)
         drain_audio(audio, POST_RESPONSE_DRAIN_SECONDS)
 
+        session = {}
         for turn in range(1, MAX_SESSION_TURNS + 1):
             log(f"conversation turn {turn}/{MAX_SESSION_TURNS}")
             command = listen_command(
@@ -628,7 +637,8 @@ def run_session(recognizer, voice, display: SpeechState, beep_path: Path, audio_
                 speak_pausing_input(audio, direction_reply, voice, display)
                 drain_audio(audio, POST_RESPONSE_DRAIN_SECONDS)
                 continue
-            if not handle_conversation_turn(audio, command, voice, display):
+            if not handle_conversation_turn(audio, command, voice, display, session,
+                                            getattr(recognizer, "last_result", {}).get("emotion")):
                 return
             drain_audio(audio, POST_RESPONSE_DRAIN_SECONDS)
 

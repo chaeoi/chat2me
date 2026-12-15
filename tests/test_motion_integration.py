@@ -234,11 +234,13 @@ def test_direction_poll_preserves_expression_until_state_transition():
     namespace = {"threading": threading, "time": time, "_UNSET": object(), "STATE_LOCK": threading.Lock(),
                  "CURRENT_STATE": {"state": "idle", "text": "", "expression": None, "direction": {}, "seq": 0, "changed_at": 0},
                  "direction_label": lambda angle: str(angle)}
+    namespace["STATE_CHANGED"] = threading.Condition(namespace["STATE_LOCK"])
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "speech_state", "exec"), namespace)
     update = namespace["update_speech_state"]
-    update(state="speaking", text="你好", expression="happy")
+    update(state="speaking", text="你好", expression="happy", levels="0123")
     result = update(direction={"ok": False, "error": "test", "updated_at": 1})
     assert result["expression"] == "happy"
+    assert result["levels"] == "0123"
     result = update(state="listening", expression=None)
     assert result["expression"] is None
 

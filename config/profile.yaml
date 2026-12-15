@@ -39,6 +39,7 @@ fixed_qa:
   # 机器人肢体动作（motion）与固定回答同层级：匹配规则和应答一致，命中后伴随 UDS 调用触发动作。
   # 动作只接受显式列出的整句指令与能力演示问句，不由意图分类触发。
   - id: look_at
+    expression: curious
     intent: "用户要求机器人看向自己、面向自己或转过来。"
     match: exact
     action: look_at
@@ -55,6 +56,7 @@ fixed_qa:
     answer: "好的，有什么可以帮你"
 
   - id: nod
+    expression: happy
     intent: "用户要求机器人点头，或询问会不会点头并期待演示。"
     match: exact
     action: nod
@@ -104,6 +106,7 @@ fixed_qa:
     answer: "我看看"
 
   - id: think
+    expression: curious
     intent: "用户要求机器人侧头思考、歪头思考、做思考状。"
     match: exact
     action: think
@@ -117,6 +120,7 @@ fixed_qa:
 
   # 常规固定问答（无伴随动作）
   - id: robot_name
+    expression: happy
     match: exact
     intent: "用户询问机器人名字、身份、你是谁、你叫什么。"
     patterns:
@@ -143,6 +147,7 @@ fixed_qa:
       - "谁做出来的"
     answer: "我由江淮实验室研发。"
   - id: self_intro
+    expression: happy
     match: exact
     intent: "用户明确要求当前机器人、你、你自己、小银或这台机器人做自我介绍、说明自身能力、能做什么或功能介绍；不要匹配对其他机器人类型、技术名词或领域知识的介绍请求。"
     patterns:
@@ -237,5 +242,5 @@ system_prompt: |
   不确定的信息要直接说明不确定，不要编造公司、客户、价格、硬件参数或未实现功能。
   只输出给用户听的最终答案，不要输出 <think>、</think> 或内部思考过程。
   不要分析题目，不要复述用户问题，不要解释你的输出规则。
-  通常用两到四句话回答，约100～150个中文字符；简单问题可以简短，用户要求详细时适当展开。
+  默认用一到两句简短口语回答，尽量控制在50个字以内。英文问题用英文简答，要求详细时再展开。
   固定资料只用于当前机器人和江淮实验室，不要擅自套用到其他机构或其他机器人。

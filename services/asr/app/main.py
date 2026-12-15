@@ -37,6 +37,9 @@ class ReachabilityResponse(BaseModel):
 
 
 class TranscribeResponse(BaseModel):
+    lang: str = ""
+    emotion: str = ""
+    event: str = ""
     text: str
     route: str
     engine: str
@@ -72,27 +75,33 @@ def create_local_recognizer() -> voice.StreamingRecognizer:
 
 
 def read_wav_upload(payload: bytes) -> tuple[np.ndarray, int]:
-    with wave.open(io.BytesIO(payload), "rb") as wav:
-        channels = wav.getnchannels()
-        sample_width = wav.getsampwidth()
-        sample_rate = wav.getframerate()
-        frames = wav.readframes(wav.getnframes())
-    if sample_width != 2:
-        raise HTTPException(status_code=400, detail="only 16-bit PCM wav is supported")
+    try:
+        with wave.open(io.BytesIO(payload), "rb") as wav:
+            channels = wav.getnchannels()
+            sample_rate = wav.getframerate()
+            nframes = wav.getnframes()
+            if wav.getsampwidth() != 2 or not (8000 <= sample_rate <= 96000):
+                raise HTTPException(status_code=400, detail="expected 16-bit PCM WAV at 8–96 kHz")
+            if not nframes or nframes > sample_rate * 120:
+                raise HTTPException(status_code=400, detail="expected up to 120 seconds of audio")
+            frames = wav.readframes(nframes)
+            if len(frames) != nframes * channels * 2:
+                raise HTTPException(status_code=400, detail="truncated WAV")
+    except (wave.Error, EOFError) as exc:
+        raise HTTPException(status_code=400, detail="invalid WAV") from exc
     data = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32767.0
     if channels > 1:
         data = data.reshape(-1, channels).mean(axis=1)
     return data.astype(np.float32, copy=False), int(sample_rate)
 
 
-def transcribe_with_recognizer(recognizer: voice.StreamingRecognizer, samples: np.ndarray, sample_rate: int) -> str:
+def transcribe_with_recognizer(recognizer: voice.StreamingRecognizer, samples: np.ndarray, sample_rate: int) -> dict[str, str]:
     stream = recognizer.create_stream()
     try:
-        chunk = max(1, int(sample_rate * voice.CHUNK_SECONDS))
-        for offset in range(0, len(samples), chunk):
-            recognizer.accept_waveform(stream, sample_rate, samples[offset : offset + chunk])
+        recognizer.accept_waveform(stream, sample_rate, samples)
         recognizer.input_finished(stream)
-        return recognizer.decode_ready(stream).strip()
+        return {"text": recognizer.decode_ready(stream).strip(),
+                **{name: stream.get(name, "") for name in ("lang", "emotion", "event")}}
     finally:
         del stream
 
@@ -151,9 +160,9 @@ async def transcribe(
         if LOCAL_RECOGNIZER is None:
             raise HTTPException(status_code=503, detail="local ASR is not ready")
         with_asr_env(local_engine(), local_model())
-        text = transcribe_with_recognizer(LOCAL_RECOGNIZER, samples, sample_rate)
+        result = transcribe_with_recognizer(LOCAL_RECOGNIZER, samples, sample_rate)
     return TranscribeResponse(
-        text=text,
+        **result,
         route="local",
         engine=local_engine(),
         model=local_model(),

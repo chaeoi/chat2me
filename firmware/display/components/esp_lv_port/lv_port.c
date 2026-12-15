@@ -155,6 +155,32 @@ esp_err_t lvgl_port_deinit(void)
     return ESP_OK;
 }
 
+/* Interval between completed LVGL refreshes, including rendering and SPI work. */
+static void display_monitor(lv_disp_drv_t *drv, uint32_t elapsed, uint32_t pixels)
+{
+    (void)drv;
+    static uint32_t previous, start, count, peak, drawing, total_pixels;
+    uint32_t now = lv_tick_get();
+    if (!previous || now - previous > 500) {
+        start = previous = now;
+        count = peak = drawing = total_pixels = 0;
+        return;
+    }
+    uint32_t interval = now - previous;
+    previous = now;
+    if (interval > peak) peak = interval;
+    count++;
+    drawing += elapsed;
+    total_pixels += pixels;
+    if (now - start >= 3000) {
+        ESP_LOGI(TAG, "refresh: frames=%lu span=%lu peak=%lu draw=%lu px=%lu",
+                 (unsigned long)count, (unsigned long)(now-start), (unsigned long)peak,
+                 (unsigned long)(drawing/count), (unsigned long)(total_pixels/count));
+        start = now;
+        count = peak = drawing = total_pixels = 0;
+    }
+}
+
 lv_disp_t *lvgl_port_add_disp(const lvgl_port_display_cfg_t *disp_cfg)
 {
     esp_err_t ret = ESP_OK;
@@ -220,11 +246,12 @@ lv_disp_t *lvgl_port_add_disp(const lvgl_port_display_cfg_t *disp_cfg)
     disp_ctx->disp_drv.hor_res = disp_cfg->hres;
     disp_ctx->disp_drv.ver_res = disp_cfg->vres;
     disp_ctx->disp_drv.flush_cb = lvgl_port_flush_callback;
+    disp_ctx->disp_drv.monitor_cb = display_monitor;
 
     disp_ctx->disp_drv.draw_buf = disp_buf;
     disp_ctx->disp_drv.user_data = disp_ctx;
-    /* Force full_fresh */
-    disp_ctx->disp_drv.full_refresh = 1;
+    /* Draw only invalidated areas. */
+    disp_ctx->disp_drv.full_refresh = 0;
 
 #if LVGL_PORT_HANDLE_FLUSH_READY
     /* Register done callback */
@@ -323,12 +350,11 @@ static void lvgl_port_task(void *arg)
             task_delay_ms = lv_timer_handler();
             lvgl_port_unlock();
         }
-        if ((task_delay_ms > lvgl_port_ctx.task_max_sleep_ms) || (1 == task_delay_ms)) {
+        if (task_delay_ms > lvgl_port_ctx.task_max_sleep_ms) {
             task_delay_ms = lvgl_port_ctx.task_max_sleep_ms;
-        } else if (task_delay_ms < 1) {
-            task_delay_ms = 1;
         }
-        vTaskDelay(pdMS_TO_TICKS(task_delay_ms));
+        TickType_t ticks = pdMS_TO_TICKS(task_delay_ms);
+        vTaskDelay(ticks ? ticks : 1);
     }
 
     lvgl_port_task_deinit();
@@ -442,7 +468,7 @@ static void lvgl_port_flush_callback(lv_disp_drv_t *drv, const lv_area_t *area, 
             case LV_DISP_ROT_90:
                 for (int y = 0; y < height; y++) {
                     for (int x = 0; x < trans_width; x++) {
-                        *(to + x * height + (height - y - 1)) = *(from + y * width + x_start_tmp + x);
+                        *(to + x * height + (height - y - 1)) = *(from + y * width + (x_start_tmp - x_start) + x);
                     }
                 }
                 x_draw_start = drv->ver_res - y_end - 1;
@@ -453,7 +479,7 @@ static void lvgl_port_flush_callback(lv_disp_drv_t *drv, const lv_area_t *area, 
             case LV_DISP_ROT_270:
                 for (int y = 0; y < height; y++) {
                     for (int x = 0; x < trans_width; x++) {
-                        *(to + (trans_width - x - 1) * height + y) = *(from + y * width + x_start_tmp + x);
+                        *(to + (trans_width - x - 1) * height + y) = *(from + y * width + (x_start_tmp - x_start) + x);
                     }
                 }
                 x_draw_start = y_start;
@@ -464,7 +490,7 @@ static void lvgl_port_flush_callback(lv_disp_drv_t *drv, const lv_area_t *area, 
             case LV_DISP_ROT_180:
                 for (int y = 0; y < trans_height; y++) {
                     for (int x = 0; x < width; x++) {
-                        *(to + (trans_height - y - 1)*width + (width - x - 1)) = *(from + y_start_tmp * width + y * (width) + x);
+                        *(to + (trans_height - y - 1)*width + (width - x - 1)) = *(from + (y_start_tmp - y_start) * width + y * (width) + x);
                     }
                 }
                 x_draw_start = drv->hor_res - x_end - 1;
@@ -475,7 +501,7 @@ static void lvgl_port_flush_callback(lv_disp_drv_t *drv, const lv_area_t *area, 
             case LV_DISP_ROT_NONE:
                 for (int y = 0; y < trans_height; y++) {
                     for (int x = 0; x < width; x++) {
-                        *(to + y * (width) + x) = *(from + y_start_tmp * width + y * (width) + x);
+                        *(to + y * (width) + x) = *(from + (y_start_tmp - y_start) * width + y * (width) + x);
                     }
                 }
                 x_draw_start = x_start;
@@ -495,7 +521,16 @@ static void lvgl_port_flush_callback(lv_disp_drv_t *drv, const lv_area_t *area, 
             }
 
             xSemaphoreTake(disp_ctx->trans_done_sem, portMAX_DELAY);
-            esp_lcd_panel_draw_bitmap(disp_ctx->panel_handle, x_draw_start, y_draw_start, x_draw_end + 1, y_draw_end + 1, to);
+            esp_err_t err = esp_lcd_panel_draw_bitmap(disp_ctx->panel_handle, x_draw_start, y_draw_start,
+                                                      x_draw_end + 1, y_draw_end + 1, to);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "LCD write failed: %s", esp_err_to_name(err));
+                break;
+            }
+            if (i + 1 == trans_count) {
+                // LVGL can immediately reuse the buffer for another dirty rectangle.
+                xSemaphoreTake(disp_ctx->trans_done_sem, portMAX_DELAY);
+            }
 
             if (LV_DISP_ROT_90 == rotate) {
                 x_start_tmp += max_width;

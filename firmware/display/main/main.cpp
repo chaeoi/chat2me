@@ -1,4 +1,7 @@
 #include <stdio.h>
+#include <initializer_list>
+#include "cJSON.h"
+#include "driver/usb_serial_jtag.h"
 #include <string.h>
 
 #include "bsp_axp2101.h"
@@ -13,7 +16,7 @@
 #include "logo_mark_data.h"
 #include "lv_port.h"
 
-#define EXAMPLE_DISPLAY_ROTATION LV_DISP_ROT_180
+#define EXAMPLE_DISPLAY_ROTATION LV_DISP_ROT_NONE
 #define EXAMPLE_LCD_H_RES 320
 #define EXAMPLE_LCD_V_RES 480
 #define LCD_BUFFER_PIXELS (EXAMPLE_LCD_H_RES * EXAMPLE_LCD_V_RES)
@@ -22,7 +25,7 @@
 
 #define BOOT_PATTERN_MS 120
 #define BOOT_PATTERN_LINES 32
-#define DISPLAY_LINE_SIZE 512
+#define DISPLAY_LINE_SIZE 1024
 #define DISPLAY_BRIGHTNESS 100
 #define THINKING_TIMEOUT_MS 15000
 #define ANIMATION_FRAME_MS 33
@@ -108,7 +111,7 @@ void lv_port_init(void)
     lvgl_port_display_cfg_t disp_cfg = {};
     disp_cfg.io_handle = io_handle;
     disp_cfg.panel_handle = panel_handle;
-    disp_cfg.buffer_size = LCD_BUFFER_PIXELS;
+    disp_cfg.buffer_size = LCD_TRANSFER_PIXELS * 2;
     disp_cfg.sw_rotate = EXAMPLE_DISPLAY_ROTATION;
     disp_cfg.hres = EXAMPLE_LCD_H_RES;
     disp_cfg.vres = EXAMPLE_LCD_V_RES;
@@ -127,25 +130,9 @@ void lv_port_init(void)
     lvgl_disp = lvgl_port_add_disp(&disp_cfg);
 }
 
-static int clamp_int(int value, int min_value, int max_value)
-{
-    if (value < min_value) {
-        return min_value;
-    }
-    if (value > max_value) {
-        return max_value;
-    }
-    return value;
-}
-
 static lv_obj_t *logo_img = NULL;
 static lv_img_dsc_t logo_dsc = {};
 static uint8_t *logo_pixels = NULL;
-static int logo_base_x = 0;
-static int logo_base_y = 0;
-static int logo_current_zoom = 256;
-static uint32_t last_anim_ms = 0;
-
 static void fill_logo_pixels(void)
 {
     uint16_t white = lv_color_white().full;
@@ -175,54 +162,116 @@ static int wave_value(uint32_t now, uint32_t period_ms, int phase_deg, int ampli
     return lv_trigo_sin((int16_t)angle) * amplitude / LV_TRIGO_SIN_MAX;
 }
 
-static int eased_cycle(uint32_t now, uint32_t period_ms, int phase_deg)
+// Keep animated pixels in a single 272 x 192 invalidation rectangle.
+static lv_obj_t *face;
+static char tone[24] = "neutral";
+static char envelope[321] = "";
+static int gaze = 0, target_gaze = 0;
+static uint32_t heartbeat_ms = 0, audio_start_ms = 0;
+static int last_blink = -1;
+
+static void stroke(lv_draw_ctx_t *ctx, int x, int y, int xx, int yy, int width, lv_color_t color)
 {
-    int angle = (int)((now * 360 / period_ms + phase_deg) % 360);
-    return (lv_trigo_sin((int16_t)angle) + LV_TRIGO_SIN_MAX) * 255 / (2 * LV_TRIGO_SIN_MAX);
+    lv_draw_line_dsc_t d;
+    lv_draw_line_dsc_init(&d);
+    d.width = width;
+    d.color = color;
+    d.round_start = d.round_end = 1;
+    lv_point_t a = {(lv_coord_t)x, (lv_coord_t)y}, b = {(lv_coord_t)xx, (lv_coord_t)yy};
+    lv_draw_line(ctx, &d, &a, &b);
 }
 
-static void render_logo_animation(uint32_t now)
+static void arc(lv_draw_ctx_t *ctx, int x, int y, int half, int height, int width, lv_color_t color)
 {
-    if (!logo_img) {
-        return;
+    int px = x-half, py = y;
+    for (int i = -7; i <= 8; ++i) {
+        int nx = x + half*i/8, ny = y + height*(64-i*i)/64;
+        stroke(ctx, px, py, nx, ny, width, color);
+        px = nx;
+        py = ny;
     }
+}
 
-    bool listening = strcmp(current_state, "listening") == 0;
-    bool thinking = strcmp(current_state, "thinking") == 0;
-    bool speaking = strcmp(current_state, "speaking") == 0;
-    bool error = strcmp(current_state, "error") == 0;
-    bool active = listening || thinking || speaking || error;
+static int blink_at(uint32_t now)
+{
+    int distance = abs((int)(now % 4300) - 3700);
+    return distance >= 120 ? 100 : distance*100/120;
+}
 
-    uint32_t elapsed = last_anim_ms == 0 ? 50 : now - last_anim_ms;
-    last_anim_ms = now;
-    int follow = elapsed > 120 ? 4 : 8;
-
-    int zoom = 256;
-
-    if (listening) {
-        zoom = 258 + wave_value(now, 3200, 20, 5);
-    } else if (thinking) {
-        zoom = 257 + wave_value(now, 4600, 0, 8) + wave_value(now, 7200, 120, 3);
-    } else if (speaking) {
-        int cycle = eased_cycle(now, 1650, 0);
-        int breathe = cycle < 128 ? cycle : 255 - cycle;
-        zoom = 257 + breathe * 16 / 128 + wave_value(now, 2600, 45, 3);
+static void paint_face(lv_event_t *event)
+{
+    lv_draw_ctx_t *ctx = lv_event_get_draw_ctx(event);
+    uint32_t now = lv_tick_get();
+    bool speaking = !strcmp(current_state, "speaking");
+    bool thinking = !strcmp(current_state, "thinking");
+    bool listening = !strcmp(current_state, "listening");
+    bool error = !strcmp(current_state, "error");
+    bool happy = speaking && !strcmp(tone, "happy");
+    bool gentle = speaking && !strcmp(tone, "gentle");
+    bool curious = speaking && (!strcmp(tone, "curious") || !strcmp(tone, "surprised"));
+    lv_color_t ink = lv_color_hex(error ? 0xff967d : gentle ? 0xffcb92 : thinking ? 0xc3beff :
+                                curious ? 0xa8f3ae : speaking && !happy ? 0x94e2ff : 0x7dffdc);
+    int dy = thinking ? -9 : happy ? wave_value(now, 1250, 0, 4) : gentle ? 4 : 0;
+    int x = 160 + gaze, y = 225 + dy;
+    for (int side : {-1, 1}) {
+        int cx = x + side*63;
+        if (error) {
+            stroke(ctx,cx-18,y,cx+18,y,9,ink);
+        } else if (happy) {
+            arc(ctx,cx,y+5,24,-19,12,ink);
+            for (int j=-1;j<=1;j++)
+                stroke(ctx,cx+9*j,y+32,cx+9*j+3,y+26,5,lv_color_hex(0xff9b96));
+        } else {
+            int height = (listening ? 31 : curious ? 24-side*6 : gentle ? 17 : 22)*blink_at(now)/100;
+            if (height < 5) stroke(ctx,cx-14,y,cx+14,y,6,ink);
+            else {
+                int radius = height < 14 ? height : 14;
+                stroke(ctx,cx,y-height+radius,cx,y+height-radius,2*radius,ink);
+                if (height>12) stroke(ctx,cx-4,y-8,cx-4,y-6,7,lv_color_white());
+            }
+            if (gentle) stroke(ctx,cx-side*17,y-40,cx+side*17,y-32,6,ink);
+            if (curious && side==-1) arc(ctx,cx,y-45,17,-7,6,ink);
+            if (listening) {
+                int h=6+wave_value(now,1100,side*90+90,3);
+                stroke(ctx,cx+side*35,y-h,cx+side*35,y+h,5,ink);
+            }
+        }
+    }
+    if (happy) {
+        int r=8+wave_value(now,1500,0,3);
+        stroke(ctx,x+98,y-32-r,x+98,y-32+r,4,lv_color_hex(0xffde89));
+        stroke(ctx,x+98-r,y-32,x+98+r,y-32,4,lv_color_hex(0xffde89));
+    }
+    if (thinking) {
+        for(int i=-1;i<=1;i++) {
+            int dot = y+63+wave_value(now,920,120+i*90,6);
+            stroke(ctx,x+i*21,dot,x+i*21,dot+1,9,ink);
+        }
     } else if (error) {
-        int pulse = eased_cycle(now, 1050, 0);
-        int breathe = pulse < 128 ? pulse : 255 - pulse;
-        zoom = 256 + breathe * 12 / 128;
+        stroke(ctx,x,y+34,x,y+50,6,ink);
+        stroke(ctx,x,y+64,x,y+65,7,ink);
+    } else {
+        unsigned idx = (now-audio_start_ms)/50;
+        int level = speaking && idx < strlen(envelope) ? envelope[idx]-'0' : 0;
+        int width=happy ? 30 : gentle ? 18 : 23;
+        int lift=gentle ? 2 : happy ? 14 : 7;
+        arc(ctx,x,y+47,width,lift,7,ink);
+        if (level>0) arc(ctx,x,y+47,width,lift+level*(gentle ? 1 : 2),7,ink);
     }
-
-    logo_current_zoom = smooth_follow(logo_current_zoom, zoom, follow);
-
-    int current_zoom = active ? clamp_int(logo_current_zoom, 250, 278) : 256;
-
-    lv_obj_set_pos(logo_img, logo_base_x, logo_base_y);
-    lv_img_set_angle(logo_img, 0);
-    lv_img_set_zoom(logo_img, (uint16_t)current_zoom);
-    lv_obj_set_style_img_opa(logo_img, LV_OPA_COVER, 0);
-    lv_obj_invalidate(logo_img);
 }
+
+static void render_face(uint32_t now)
+{
+    if (!face) return;
+    bool idle = !strcmp(current_state,"idle");
+    int blink = blink_at(now);
+    int target = !strcmp(current_state,"listening") ? target_gaze : !strcmp(current_state,"thinking") ? 8 : 0;
+    if (idle && last_blink == blink && gaze == target) return;
+    gaze = smooth_follow(gaze,target,4);
+    last_blink = blink;
+    lv_obj_invalidate(face);
+}
+
 
 static bool create_logo_mark(int logo_x, int logo_y)
 {
@@ -250,7 +299,7 @@ static bool create_logo_mark(int logo_x, int logo_y)
     lv_img_set_pivot(logo_img, LOGO_MARK_WIDTH / 2, LOGO_MARK_HEIGHT / 2);
     lv_img_set_antialias(logo_img, true);
     lv_img_set_angle(logo_img, 0);
-    lv_img_set_zoom(logo_img, 256);
+    lv_img_set_zoom(logo_img, 48);
     lv_obj_set_style_img_opa(logo_img, LV_OPA_COVER, 0);
     lv_obj_set_pos(logo_img, logo_x, logo_y);
     return true;
@@ -264,12 +313,13 @@ static void build_ui(void)
     lv_obj_set_style_bg_color(root, color_bg, 0);
     lv_obj_set_style_bg_grad_dir(root, LV_GRAD_DIR_NONE, 0);
 
-    int logo_x = (EXAMPLE_LCD_H_RES - LOGO_MARK_WIDTH) / 2;
-    int logo_y = (EXAMPLE_LCD_V_RES - LOGO_MARK_HEIGHT) / 2;
-    logo_base_x = logo_x;
-    logo_base_y = logo_y;
-    logo_current_zoom = 256;
-    create_logo_mark(logo_x, logo_y);
+    create_logo_mark((EXAMPLE_LCD_H_RES - LOGO_MARK_WIDTH) / 2, 70 - LOGO_MARK_HEIGHT / 2);
+    face = lv_obj_create(root);
+    lv_obj_remove_style_all(face);
+    lv_obj_set_size(face,272,192);
+    lv_obj_center(face);
+    lv_obj_clear_flag(face, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(face, paint_face, LV_EVENT_DRAW_MAIN, NULL);
 }
 
 static void ensure_ui_ready_locked(void)
@@ -314,7 +364,7 @@ static void set_display_state_locked(const char *state)
 
 static void apply_state_ui(void)
 {
-    render_logo_animation(lv_tick_get());
+    render_face(lv_tick_get());
 }
 
 static void animate_cb(lv_timer_t *timer)
@@ -323,12 +373,13 @@ static void animate_cb(lv_timer_t *timer)
     uint32_t now = lv_tick_get();
     bool thinking = strcmp(current_state, "thinking") == 0;
 
-    if (thinking && now - state_changed_ms > THINKING_TIMEOUT_MS) {
+    if ((thinking && now - state_changed_ms > THINKING_TIMEOUT_MS) ||
+        (strcmp(current_state, "idle") && now - heartbeat_ms > 6000)) {
         set_display_state_locked("idle");
         apply_state_ui();
     }
 
-    render_logo_animation(now);
+    render_face(now);
 }
 
 static void force_display_refresh_locked(void)
@@ -364,56 +415,63 @@ static void startup_refresh_task(void *arg)
     vTaskDelete(NULL);
 }
 
-// 极简 JSON 提取：仅支持 "key":"value" 形式的字符串字段，value 内不能含转义引号。
-// 数字/布尔字段（如 ts）无法读取；需要更多字段时请改用真正的 JSON 解析。
-static bool extract_json_value(const char *line, const char *key, char *out, size_t out_size)
+static const char *field(cJSON *obj, const char *name, const char *fallback)
 {
-    char needle[32];
-    snprintf(needle, sizeof(needle), "\"%s\":\"", key);
-    const char *start = strstr(line, needle);
-    if (!start) {
-        return false;
-    }
-    start += strlen(needle);
-    const char *end = strchr(start, '"');
-    if (!end) {
-        return false;
-    }
-    size_t len = end - start;
-    if (len >= out_size) {
-        len = out_size - 1;
-    }
-    memcpy(out, start, len);
-    out[len] = '\0';
-    return true;
+    const char *s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(obj, name));
+    return s ? s : fallback;
 }
 
 static void handle_line(const char *line)
 {
-    char state[24] = "";
-    if (!extract_json_value(line, "state", state, sizeof(state))) {
-        return;
-    }
-
-    if (lvgl_port_lock(100)) {
-        ensure_ui_ready_locked();
-        set_display_state_locked(state);
-        apply_state_ui();
-        force_display_refresh_locked();
+    cJSON *obj = cJSON_Parse(line);
+    if (!obj) return;
+    const char *state = field(obj, "state", "");
+    if (*state && lvgl_port_lock(100)) {
+        heartbeat_ms = lv_tick_get();
+        const char *next_tone = field(obj, "expression", "neutral");
+        const char *levels = field(obj, "levels", "");
+        bool changed = strcmp(state,current_state) || strcmp(tone,next_tone);
+        if (strcmp(state,current_state)) set_display_state_locked(state);
+        if (changed || strcmp(levels,envelope)) {
+            strlcpy(tone, next_tone, sizeof(tone));
+            strlcpy(envelope, levels, sizeof(envelope));
+            envelope[strspn(envelope,"0123456789")] = 0;
+            audio_start_ms = heartbeat_ms;
+            last_blink = -1;
+        }
+        const char *side = field(obj, "gaze", "");
+        target_gaze = !strcmp(side,"left") ? -11 : !strcmp(side,"right") ? 11 : 0;
+        if (changed) {
+            apply_state_ui();
+            ESP_LOGI(TAG, "state=%s expression=%s levels=%u", current_state, tone, (unsigned)strlen(envelope));
+        }
         lvgl_port_unlock();
     }
+    cJSON_Delete(obj);
 }
 
 static void uart_task(void *arg)
 {
-    // 协议为每行一条 JSON。超过 DISPLAY_LINE_SIZE 的行会被 fgets 拆成两段而解析失败；
-    // 发送端 text 受 DISPLAY_TEXT_MAX_CHARS 限制，正常不会超长。
+    // A JSON event may span several 64-byte USB packets. Discard overlong
+    // events until the next newline without interpreting their suffix.
+    usb_serial_jtag_driver_config_t cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+    cfg.rx_buffer_size = DISPLAY_LINE_SIZE * 2;
+    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&cfg));
+    char line[DISPLAY_LINE_SIZE];
+    uint8_t bytes[128];
+    size_t used = 0;
     while (true) {
-        char line[DISPLAY_LINE_SIZE] = {};
-        if (fgets(line, sizeof(line), stdin) != NULL) {
-            handle_line(line);
-        } else {
-            vTaskDelay(pdMS_TO_TICKS(50));
+        int count = usb_serial_jtag_read_bytes(bytes, sizeof(bytes), portMAX_DELAY);
+        for (int i = 0; i < count; ++i) {
+            if (bytes[i] == '\n') {
+                if (used && used < sizeof(line)) {
+                    line[used] = 0;
+                    handle_line(line);
+                }
+                used = 0;
+            } else if (used < sizeof(line)) {
+                line[used++] = (char)bytes[i];
+            }
         }
     }
 }
@@ -432,7 +490,6 @@ extern "C" void app_main(void)
     draw_boot_pattern();
 
     lv_port_init();
-    ESP_LOGI(TAG, "serial status input ready on console stdin");
 
     if (!initialize_ui_with_retry()) {
         ESP_LOGE(TAG, "ui init failed after retries, restarting");
@@ -442,5 +499,5 @@ extern "C" void app_main(void)
     backlight_enabled = true;
 
     xTaskCreate(startup_refresh_task, "display_startup_refresh", 4096, NULL, 5, NULL);
-    xTaskCreate(uart_task, "uart_status", 4096, NULL, 8, NULL);
+    xTaskCreate(uart_task, "uart_status", 6144, NULL, 8, NULL);
 }

@@ -72,6 +72,10 @@ def apply_event(payload: dict[str, object]) -> None:
     state = str(payload.get("state") or "idle")[:24]
     text = str(payload.get("text") or "")[:DISPLAY_TEXT_MAX_CHARS]
     expression = str(payload.get("expression") or "").strip() or None
+    direction = payload.get("direction") or {}
+    sector = str(direction.get("sector") or "") if isinstance(direction, dict) and direction.get("ok") else ""
+    gaze = "left" if "left" in sector else "right" if "right" in sector else "center"
+    levels = str(payload.get("levels") or "")[:320]
     seq_value = payload.get("seq")
     seq = int(seq_value) if isinstance(seq_value, int) else int(last_event["seq"]) + 1
     with state_lock:
@@ -81,12 +85,14 @@ def apply_event(payload: dict[str, object]) -> None:
                 "state": state,
                 "text": text,
                 "expression": expression,
+                "levels": levels,
+                "gaze": gaze,
                 "seq": seq,
                 "changed_at": payload.get("changed_at") or time.time(),
                 "source_status": "ok",
             }
         )
-    display.set_state(state, text, expression=expression)
+        display.set_state(state, text, expression=expression, levels=levels, gaze=gaze)
     log(f"relay state: {state} expression: {expression}", level="debug")
 
 
@@ -98,13 +104,14 @@ def set_source_error(error: str) -> None:
 
 def poll_speech_state() -> None:
     interval = max(0.1, RELAY_POLL_SECONDS)
-    last_seq: int | None = None
+    last_seq = -1
+    client = httpx.Client(timeout=max(1.0, RELAY_SOURCE_TIMEOUT_SECONDS))
     while True:
         try:
-            with httpx.Client(timeout=RELAY_SOURCE_TIMEOUT_SECONDS) as client:
-                response = client.get(RELAY_SOURCE_URL)
-                response.raise_for_status()
-                payload = response.json()
+            started = time.monotonic()
+            response = client.get(RELAY_SOURCE_URL, params={"after": last_seq})
+            response.raise_for_status()
+            payload = response.json()
             if not isinstance(payload, dict):
                 raise ValueError("invalid state payload")
             seq_value = payload.get("seq")
@@ -112,20 +119,26 @@ def poll_speech_state() -> None:
             if seq is None or seq != last_seq:
                 apply_event(payload)
                 last_seq = seq
+            elif time.monotonic() - started < interval:
+                time.sleep(interval)  # legacy Speech ignores the long-poll parameter
         except Exception as exc:
             set_source_error(f"unavailable:{exc.__class__.__name__}")
-        time.sleep(interval)
+            last_seq = -1
+            time.sleep(interval)
 
 
 def sync_display_state() -> None:
     while True:
         time.sleep(DISPLAY_SYNC_SECONDS)
         with state_lock:
+            if not last_event["ok"]:
+                continue  # Let the display return to idle when Speech goes away.
             state = str(last_event["state"])
             text = str(last_event["text"])
             expression = last_event.get("expression")
             expression_str = str(expression) if expression else None
-        display.set_state(state, text, expression=expression_str)
+            display.set_state(state, text, expression=expression_str,
+                              levels=str(last_event.get("levels") or ""), gaze=str(last_event.get("gaze") or ""))
 
 
 class RelayHandler(BaseHTTPRequestHandler):

@@ -1,5 +1,7 @@
 # Chat2Me
 
+[查看 2.0 实机测试、模型选择、部署与回退方法](benchmarks/README.md)
+
 Chat2Me 是一套面向机器人本体部署的中文语音交互系统。当前目标平台是 NVIDIA Jetson / ARM64，默认外设包括 ReSpeaker USB 麦克风阵列、ALSA 或 PulseAudio 扬声器，以及通过 USB Serial/JTAG 连接的 ESP32-S3 状态屏。
 
 系统由六个容器组成：`chat2me-speech` 负责唤醒、录音、播放和状态；`chat2me-asr` 负责语音识别；`chat2me-core` 负责编排、安全策略、固定问答和意图路由；`chat2me-llm` 负责本地 Ollama 与在线 OpenAI-compatible 模型的路由；`chat2me-tts` 负责语音合成；`chat2me-relay` 负责把语音状态同步到显示屏等外设。
@@ -93,16 +95,16 @@ Compose 服务：
 2. 输入命中 `blocked_keywords` 时直接返回阻断回复。
 3. 对用户文本做空白、标点、唤醒词和“您/你”归一化，快速匹配 `fixed_qa[*].patterns`（默认 profile 全部使用整句匹配，避免机构名等短词截走具体问题）。
 4. 快速命中时由 `execute_fixed_item` 返回应答；若包含 `action`，Core 在发送响应后通过后台任务向 Unix socket 派发动作。
-5. 未命中时，Core 调用 `chat2me-llm /intent` 做本地意图分类。
+5. 本地模式默认启用 `DIALOGUE_SINGLE_PASS=1`。未命中快速规则时，Core 请求 `/dialogue`，一次推理得到路线、语气和答案。关闭开关、在线模式或结构化响应无效时，走原有 `/intent` 和 `/chat`。
 6. 意图分类返回 `fixed_qa` 时，只允许选择不带动作的普通固定问答；动作条目不进入分类目录，也不会通过分类结果触发。
-7. 意图分类返回 `blocked`、`direction`、`session_end` 由 Core 直接执行；`chat` 进入通用 LLM。
+7. Core 处理阻断、方向和告别。语音会话只保留上一轮有效问答用于追问。
 8. 普通聊天同时携带机器人身份、固定资料和回复风格；LLM 输出仍会经过一次安全关键词过滤。
 
 意图目录来自 `profile.yaml` 的 `intent_router` 和不带动作的 `fixed_qa[*].intent`。分类默认与聊天共用 4B 模型，使用 JSON schema 约束输出，并预留独立的上下文和输出预算。目录包含固定答案，只有能完整回答当前问题时才允许命中。动作只由配置中的明确整句匹配触发，避免“不要点头”、假设句或模型误判变成实际动作。“你能帮我点个头吗”等允许的口语变体需要列入动作条目的 `patterns`。
 
 ### 机器人动作与表情扩展
 
-机器人动作（motion）与表情（expression）是固定回答体系的附属操作，在 `config/profile.yaml` 的 `fixed_qa` 条目中统一配置：
+固定问答可在 `config/profile.yaml` 的 `fixed_qa` 中指定动作和表情。普通聊天根据回答语气选择表情。
 
 ```yaml
 fixed_qa:
@@ -150,7 +152,7 @@ socket 文件路径仍由 `runtime.env` 中的 `MOTION_SOCKET` 指定，代码�
 
 动作条目还可配置 `params` 对象，原样传给 motion。`move_joints` 接受 `left_arm`（7 维）、`right_arm`（7 维）、`head`（3 维）和 `duration_ms`；标定好的自定义动作可直接使用动作名称。motion 统一维护完整 17 关节目标，经 `/throw/arm_joint_command` 交给 `_head.py`，不直接写底层电机话题。部署需使用新版 motion 配置，并让 `_head.py` 处于 disturb 策略的 X-MANUAL 模式。
 
-可选的 `expression` 随 `Core -> Speech -> Relay` 状态传递并写入串口；方向轮询会保留当前表情，切换说话状态时可清除。仓库中的现有显示固件只消费 `state`，指定表情的渲染需要固件支持对应字段，不能仅凭串口传输成功判断已显示。
+`expression` 从 Core 经 Speech 和 Relay 送到屏幕。方向更新保留表情。动作只由本轮整句规则触发，模型无法指定动作。
 
 ### LLM 路由
 
@@ -159,25 +161,25 @@ socket 文件路径仍由 `runtime.env` 中的 `MOTION_SOCKET` 指定，代码�
 - `LLM_ENGINE=ollama` 或 `local`：直接调用本地 Ollama。
 - `LLM_ENGINE=online`：后台探测在线 OpenAI-compatible 接口；在线可用时走在线模型，请求失败或不可达时回落到 `OLLAMA_MODEL`。
 
-本地意图分类始终走 Ollama，由 `INTENT_MODEL` 指定。它不受 `LLM_ENGINE=online` 影响，这样在线链路不可用时仍能处理固定问答、方向、结束会话和安全拦截。
+单次推理使用 `OLLAMA_MODEL`。兼容模式下的独立意图分类仍用本地 `INTENT_MODEL`。
 
 ### ASR 和 TTS
 
-`chat2me-asr` 接收 16-bit PCM WAV，使用 Sherpa ONNX SenseVoice 返回文本。启动时可根据 `homophones.yaml` 生成同音替换 FST，用于把常见同音误识别修正为业务词。
+`chat2me-asr` 接收 8–96 kHz、最长 120 秒的 16-bit PCM WAV，在 Sherpa 内重采样。返回文本、语言、情绪和声音事件。启动时可根据 `homophones.yaml` 生成同音替换 FST。
 
-`chat2me-tts` 默认在线优先。`VOICE_TTS_ENGINE=online` 时服务后台探活 EdgeTTS；在线请求失败时自动回落到本地 MeloTTS。TTS 输出统一为 `audio/wav`，由 `chat2me-speech` 播放。
+`chat2me-tts` 默认在后台验证 EdgeTTS 实际合成。依赖固定为 EdgeTTS 7.4.2。启动时实际合成并缓存唤醒回应，在线请求超过 8 秒或连接失败时使用本机 CUDA MeloTTS。失败后冷却 15 秒，再自动验证在线合成并恢复。每个引擎的 PCM 缓存受总字节和条数双重限制。缓冲播放在收到完整、安全过滤后的答案后按句准备音频，最多提前一句。
 
 ### 状态和显示
 
-`chat2me-speech` 维护 `/state`，包含当前状态、显示文本、序号和方向信息。`chat2me-relay` 轮询该接口，只在序号变化时写入串口。
+Relay 使用 `GET /state?after=<seq>` 等待 Speech 的状态更新，最长 650 毫秒。变化立即写串口，默认每秒重发心跳。
 
 ESP32-S3 显示固件通过 USB Serial/JTAG 接收单行 JSON：
 
 ```json
-{"state":"speaking","text":"回答内容"}
+{"state":"speaking","expression":"happy","levels":"0369410","gaze":"left"}
 ```
 
-当前固件使用 `state` 更新 LVGL 状态动画，`text` 保留给后续显示文本、动作提示或其他外设使用。
+[屏幕固件](firmware/display/README.md) 根据状态、语气、语音响度和方位在本地绘图。
 
 ## 快速启动
 
@@ -271,7 +273,7 @@ OLLAMA_MODEL=qwen3:4b-instruct
 
 ```env
 VOICE_ASR_ENGINE=sensevoice
-VOICE_ASR_MODEL=sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09
+VOICE_ASR_MODEL=sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17
 SENSEVOICE_LANGUAGE=auto
 SENSEVOICE_USE_ITN=1
 ASR_HOMOPHONE_REPLACER_ENABLED=1
@@ -280,7 +282,7 @@ ASR_NOISE_CALIBRATION_SECONDS=0.2
 ASR_PREROLL_SECONDS=0.5
 ```
 
-默认回答约100～150字，语音上限180字、播放超时90秒。`profile.yaml` 决定回答风格，`LLM_MAX_TOKENS` 决定生成预算，`SPEECH_TTS_MAX_CHARS` 决定朗读上限。语音端请求超时需覆盖意图分类和完整生成时间。
+默认一到两句口语回答，尽量控制在 50 字以内。语音上限 180 字，播放超时 90 秒。
 
 ReSpeaker 播放设备为 `plughw:ArrayUAC10,0`，麦克风相对机器人向左偏90度：`RESPEAKER_DOA_FRONT_OFFSET_DEGREES=90`。已按最大音量设置归一化目标和峰值上限为0 dBFS、最大增益1000，实际增益仍受峰值限制。
 
@@ -336,6 +338,7 @@ MELOTTS_DISABLE_BERT=1
 | `GET` | `/llm/reachability` | 在线模型探活结果 |
 | `POST` | `/chat` | LLM 问答 |
 | `POST` | `/intent` | 本地意图分类 |
+| `POST` | `/dialogue` | 本地结构化路由、语气与回答 |
 
 ### chat2me-asr
 

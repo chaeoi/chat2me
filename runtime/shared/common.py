@@ -87,6 +87,30 @@ def env_csv(key: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in env_value(key).split(",") if item.strip())
 
 
+def matches_session_end(text: str, phrases: tuple[str, ...] | list[str]) -> bool:
+    # Keep quotation marks so quoted instructions cannot close a session.
+    if re.search(r"[\"'“”‘’「」『』`]", text):
+        return False
+    normalized = re.sub(r"[\s，。！？,.!?]", "", text).lower()
+    if re.search(r"不要|别|不想|不必|不能|不是|不准", normalized):
+        return False
+    if normalized in {"goodbye", "bye", "bye-bye", "exit", "byebye"}:
+        return True
+    endings = {
+        value for phrase in phrases
+        if (value := re.sub(r"[\s，。！？,.!?]", "", phrase).lower())
+    }
+    # In this assistant, the colloquial “退一下” ends service. Physical
+    # movement such as “向后退一步” still belongs to the action router.
+    if "退下" in endings:
+        endings.add("退一下")
+    if not endings:
+        return False
+    choices = "|".join(re.escape(phrase) for phrase in sorted(endings, key=len, reverse=True))
+    prefix = r"(?:(?:先到这里|好吧|好的|那就|那|请你|请您|请|你|您|直接|先|现在))*"
+    return bool(re.fullmatch(prefix + "(?:" + choices + r")[吧啦了啊呀]?", normalized))
+
+
 DIRECTION_SECTORS = (
     ("front", "正前方"),
     ("front_right", "右前方"),
@@ -209,7 +233,8 @@ class DisplayClient:
             log(f"display serial resolved: {port}")
         return port
 
-    def set_state(self, state: str, text: str = "", expression: str | None = None) -> None:
+    def set_state(self, state: str, text: str = "", expression: str | None = None,
+                  levels: str = "", gaze: str = "") -> None:
         if not self.enabled:
             return
         if time.monotonic() < self._disabled_until:
@@ -220,7 +245,14 @@ class DisplayClient:
             "ts": int(time.time()),
         }
         if expression:
-            payload["expression"] = expression
+            payload["expression"] = expression[:23]
+        if levels and levels.isascii() and levels.isdigit():
+            payload["levels"] = levels[:320]
+        if gaze:
+            payload["gaze"] = gaze
+        # Bound escaped UTF-8 text independently of Python character count.
+        if len(json.dumps(payload["text"], ensure_ascii=False).encode()) > 360:
+            payload["text"] = ""
         line = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         try:
             import serial
@@ -269,3 +301,28 @@ class DisplayClient:
                 log(f"display serial write failed: {exc}", level="warning")
                 self._close_locked()
                 self._disabled_until = time.monotonic() + self.retry_seconds
+
+
+# HTTPX is intentionally lazy: audio-only images do not require its async stack.
+class ServiceHTTP:
+    def __init__(self) -> None:
+        self.client = None
+
+    async def __aenter__(self):
+        import httpx
+
+        self.client = httpx.AsyncClient(limits=httpx.Limits(max_keepalive_connections=4, keepalive_expiry=60))
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.client.aclose()
+        self.client = None
+
+    async def request(self, method: str, url: str, **kwargs):
+        if self.client is not None:
+            return await self.client.request(method, url, **kwargs)
+        # Standalone callers without ASGI lifespan (including offline tests).
+        import httpx
+
+        async with httpx.AsyncClient() as client:
+            return await client.request(method, url, **kwargs)

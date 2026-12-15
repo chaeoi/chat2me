@@ -10,9 +10,9 @@ KWS_MODEL_URL="${KWS_MODEL_URL:-https://github.com/k2-fsa/sherpa-onnx/releases/d
 KWS_MODEL_SHA256="${KWS_MODEL_SHA256:-68447f4fbc67e70eee3a93961f36e81e98f47aef73ce7e7ca00885c6cd3616a6}"
 
 ASR_MODEL_ENGINE="sensevoice"
-ASR_MODEL_NAME="sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09"
+ASR_MODEL_NAME="sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
 ASR_MODEL_URL="${ASR_MODEL_URL:-https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/${ASR_MODEL_NAME}.tar.bz2}"
-ASR_MODEL_SHA256="${ASR_MODEL_SHA256:-7305f7905bfcf77fa0b39388a313f3da35c68d971661a65475b56fb2162c8e63}"
+ASR_MODEL_SHA256="${ASR_MODEL_SHA256:-7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e}"
 
 ASR_HOMOPHONE_LEXICON_URL="${ASR_HOMOPHONE_LEXICON_URL:-https://github.com/k2-fsa/sherpa-onnx/releases/download/hr-files/lexicon.txt}"
 ASR_HOMOPHONE_LEXICON_SHA256="${ASR_HOMOPHONE_LEXICON_SHA256:-978900e511bc481b8630cb6e4a573c12566fa092c366d5396e2c3823dec9dcb9}"

@@ -1,5 +1,5 @@
 cn2an==0.5.22
-edge-tts==7.2.8
+edge-tts==7.4.2
 eval_type_backport==0.2.2
 fastapi==0.115.6
 g2p_en==2.1.0

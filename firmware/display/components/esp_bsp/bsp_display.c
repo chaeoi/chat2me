@@ -63,7 +63,7 @@ void bsp_display_init(esp_lcd_panel_io_handle_t *io_handle, esp_lcd_panel_handle
     ESP_ERROR_CHECK(esp_lcd_panel_init(*panel_handle));
     vTaskDelay(pdMS_TO_TICKS(120));
     ESP_ERROR_CHECK(esp_lcd_panel_invert_color(*panel_handle, true));
-    ESP_ERROR_CHECK(esp_lcd_panel_mirror(*panel_handle, true, false));
+    ESP_ERROR_CHECK(esp_lcd_panel_mirror(*panel_handle, false, true));
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(*panel_handle, true));
     vTaskDelay(pdMS_TO_TICKS(80));
 }

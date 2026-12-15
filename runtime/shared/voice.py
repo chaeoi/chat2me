@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import gc
+import asyncio
 import io
 import logging
 import os
@@ -10,13 +10,14 @@ import threading
 import time
 import wave
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from itertools import chain
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Protocol, TypedDict
 
-from app.common import DisplayClient, env_bool, env_csv, env_float, env_int, env_value, log
+from app.common import DisplayClient, env_bool, env_csv, env_float, env_int, env_value, log, matches_session_end
 import numpy as np
 
 
@@ -265,8 +266,7 @@ class SenseVoiceRecognizer:
         }
 
     def accept_waveform(self, stream: dict[str, Any], sample_rate: int, samples: np.ndarray) -> None:
-        if sample_rate != SAMPLE_RATE:
-            raise RuntimeError(f"SenseVoice ASR input must be {SAMPLE_RATE} Hz")
+        # Sherpa's offline stream resamples to its feature rate when needed.
         audio = np.asarray(samples, dtype=np.float32).reshape(-1)
         if not audio.size:
             return
@@ -286,12 +286,15 @@ class SenseVoiceRecognizer:
             stream["text"] = ""
             return
 
-        audio = np.concatenate(chunks).astype(np.float32, copy=False)
+        audio = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
         offline_stream = self.recognizer.create_stream()
         try:
             offline_stream.accept_waveform(int(stream.get("sample_rate") or SAMPLE_RATE), audio)
             self.recognizer.decode_stream(offline_stream)
-            stream["text"] = offline_result_text(getattr(offline_stream, "result", ""))
+            result = getattr(offline_stream, "result", "")
+            stream["text"] = offline_result_text(result)
+            for attr in ("lang", "emotion", "event"):
+                stream[attr] = str(getattr(result, attr, "") or "").strip("<|>").lower()
         finally:
             del offline_stream
 
@@ -307,33 +310,13 @@ class RemoteBatchRecognizer:
         self.sample_rate = SAMPLE_RATE
 
     def create_stream(self) -> dict[str, Any]:
-        return {
-            "chunks": [],
-            "seconds": 0.0,
-            "active_seconds": 0.0,
-            "speech_started": False,
-            "endpoint": False,
-            "finalized": False,
-            "text": "",
-        }
+        self.last_result = {}
+        return {"chunks": [], "finalized": False, "text": ""}
 
     def accept_waveform(self, stream: dict[str, Any], sample_rate: int, samples: np.ndarray) -> None:
         if sample_rate != self.sample_rate:
             raise RuntimeError(f"remote ASR input must be {self.sample_rate} Hz")
-        audio = np.asarray(samples, dtype=np.float32).reshape(-1)
-        if not audio.size:
-            return
-        stream["chunks"].append(audio.copy())
-        seconds = len(audio) / max(1, sample_rate)
-        stream["seconds"] = float(stream["seconds"]) + seconds
-        rms = audio_rms(audio)
-        if rms >= SPEECH_RMS_THRESHOLD:
-            stream["speech_started"] = True
-            stream["active_seconds"] = float(stream["seconds"])
-        elif stream["speech_started"]:
-            trailing = float(stream["seconds"]) - float(stream["active_seconds"])
-            if float(stream["seconds"]) >= COMMAND_MIN_SECONDS and trailing >= COMMAND_INITIAL_GRACE_SECONDS:
-                stream["endpoint"] = True
+        stream["chunks"].append(np.asarray(samples, dtype=np.float32).reshape(-1).copy())
 
     def input_finished(self, stream: dict[str, Any]) -> None:
         if stream.get("finalized"):
@@ -343,14 +326,15 @@ class RemoteBatchRecognizer:
         if not chunks:
             stream["text"] = ""
             return
-        audio = np.concatenate(chunks).astype(np.float32, copy=False)
-        stream["text"] = transcribe_remote_audio(audio, self.sample_rate)
+        audio = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+        self.last_result = transcribe_remote_audio(audio, self.sample_rate)
+        stream["text"] = str(self.last_result.get("text") or "").strip()
 
     def decode_ready(self, stream: dict[str, Any]) -> str:
         return str(stream.get("text") or "").strip()
 
     def is_endpoint(self, stream: dict[str, Any]) -> bool:
-        return bool(stream.get("endpoint", False))
+        return False  # listen_command owns the combined hardware VAD and RMS endpoint
 
 
 # 语音链路对 ASR/TTS/Core 的调用是串行低频的，共用一个连接池避免每轮握手。
@@ -382,7 +366,7 @@ def float_audio_to_wav_bytes(samples: np.ndarray, sample_rate: int) -> bytes:
     return buffer.getvalue()
 
 
-def transcribe_remote_audio(samples: np.ndarray, sample_rate: int) -> str:
+def transcribe_remote_audio(samples: np.ndarray, sample_rate: int) -> dict[str, Any]:
     import httpx
 
     wav_bytes = float_audio_to_wav_bytes(samples, sample_rate)
@@ -396,7 +380,7 @@ def transcribe_remote_audio(samples: np.ndarray, sample_rate: int) -> str:
     model = payload.get("model")
     fallback = payload.get("fallback")
     log(f"remote asr result: route={route} engine={engine} model={model} fallback={fallback}", level="debug")
-    return str(payload.get("text") or "").strip()
+    return payload
 
 
 def create_sensevoice_asr() -> StreamingRecognizer:
@@ -535,10 +519,13 @@ class CachedTextToSpeech:
         self.max_bytes = max(0, max_bytes)
         self.cache: dict[str, tuple[bytes, ...]] = {}
         self.order: deque[str] = deque()
+        self.cached_bytes = 0
 
     def synthesize_pcm(self, text: str) -> Iterable[bytes]:
         cached = self.cache.get(text)
         if cached is not None:
+            self.order.remove(text)
+            self.order.append(text)
             for chunk in cached:
                 yield chunk
             return
@@ -560,9 +547,10 @@ class CachedTextToSpeech:
         if cacheable and chunks:
             self.cache[text] = tuple(chunks)
             self.order.append(text)
-            while len(self.order) > self.max_items:
+            self.cached_bytes += total_bytes
+            while len(self.order) > self.max_items or self.cached_bytes > self.max_bytes:
                 old_text = self.order.popleft()
-                self.cache.pop(old_text, None)
+                self.cached_bytes -= sum(map(len, self.cache.pop(old_text)))
 
     def preload(self, text: str) -> None:
         if text and text not in self.cache:
@@ -701,6 +689,16 @@ def warmup_tts(voice: TextToSpeech) -> None:
 
 
 def synthesize_edge_tts_audio(text: str) -> bytes:
+    # Called by the synchronous TTS worker. Cancel the actual network operation
+    # even if the caller has already timed out and switched to the local voice.
+    async def bounded() -> bytes:
+        deadline = max(1, EDGE_TTS_CONNECT_TIMEOUT_SECONDS + EDGE_TTS_RECEIVE_TIMEOUT_SECONDS)
+        return await asyncio.wait_for(_edge_audio(text), timeout=deadline)
+
+    return asyncio.run(bounded())
+
+
+async def _edge_audio(text: str) -> bytes:
     import edge_tts
 
     communicate = edge_tts.Communicate(
@@ -714,7 +712,7 @@ def synthesize_edge_tts_audio(text: str) -> bytes:
         receive_timeout=EDGE_TTS_RECEIVE_TIMEOUT_SECONDS,
     )
     chunks: list[bytes] = []
-    for message in communicate.stream_sync():
+    async for message in communicate.stream():
         if message.get("type") == "audio":
             chunks.append(bytes(message.get("data") or b""))
     if not chunks:
@@ -902,7 +900,7 @@ def spoken_text(text: str) -> str:
     if SPEECH_TTS_MAX_CHARS <= 0 or len(cleaned) <= SPEECH_TTS_MAX_CHARS:
         return cleaned
 
-    parts = re.findall(r"[^。！？!?]+[。！？!?]?", cleaned)
+    parts = re.split(r"(?<=[。！？!?])|(?<=\.)(?=\s+[A-Z])", cleaned)
     output = ""
     for part in parts:
         if not part:
@@ -914,9 +912,60 @@ def spoken_text(text: str) -> str:
     if not output:
         output = cleaned[:SPEECH_TTS_MAX_CHARS].rstrip("，,、；;：: ")
     output = output.rstrip()
-    if output and output[-1] not in "。！？!?":
-        output += "。"
+    if output and output[-1] not in "。！？!?.":
+        if output.isascii() and " " in output:
+            output = output.rsplit(" ", 1)[0] + "."
+        else:
+            output += "。"
     return output
+
+
+def mouth_levels(pcm: bytes, sample_rate: int) -> str:
+    """One ASCII level per 50 ms, bounded to 16 seconds per segment."""
+    size = max(1, sample_rate // 20)
+    audio = np.frombuffer(pcm, dtype="<i2")[:320 * size]
+    if not len(audio):
+        return ""
+    frames = np.pad(audio, (0, -len(audio) % size)).reshape(-1, size).astype(np.float32)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    scale = max(256.0, float(np.percentile(rms, 90)))
+    return "".join(str(int(v)) for v in np.clip(np.rint(rms * 8 / scale), 0, 9))
+
+
+def speech_segments(text: str) -> list[str]:
+    if len(text) < 45 or not env_bool("TTS_SENTENCE_PIPELINE", True):
+        return [text]
+    sentences = re.split(r"(?<=[。！？!?])|(?<=\.)(?=\s+[A-Z])", text)
+    chunks = []
+    pending = ""
+    for part in sentences:
+        pending += part
+        if len(pending) >= 10:
+            chunks.append(pending.strip())
+            pending = ""
+    if pending.strip():
+        chunks.append(pending.strip())
+    return chunks or [text]
+
+
+def play_response(text: str, display: DisplayClient, expression: str | None) -> None:
+    # Core has already filtered the complete answer. Only synthesize one segment ahead.
+    def prepare(part: str) -> tuple[bytes, int]:
+        return wav_bytes_to_pcm(synthesize_remote_wav(part))
+
+    parts = speech_segments(text)
+    start = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(prepare, parts[0])
+        for i, part in enumerate(parts):
+            pcm, rate = future.result()
+            if i + 1 < len(parts):
+                future = pool.submit(prepare, parts[i + 1])
+            display.set_state("speaking", part, expression=expression, levels=mouth_levels(pcm, rate))
+            if i == 0:
+                log(f"speech ready: first_pcm_ms={int(1000*(time.perf_counter()-start))} parts={len(parts)}")
+            run_aplay(["aplay", "-q", "-D", OUTPUT_DEVICE, "-t", "raw", "-f", "S16_LE",
+                       "-c", "1", "-r", str(rate)], pcm)
 
 
 def speak_pausing_input(
@@ -928,10 +977,13 @@ def speak_pausing_input(
 ) -> None:
     if not text:
         return
-    display.set_state("speaking", text, expression=expression)
     audio.stop()
     try:
-        speak(text, voice)
+        if isinstance(voice, RemoteTextToSpeech) and tts_playback_mode() == "buffered":
+            play_response(text, display, expression)
+        else:
+            display.set_state("speaking", text, expression=expression)
+            speak(text, voice)
     finally:
         audio.start()
         display.set_state("listening")
@@ -1102,7 +1154,11 @@ def listen_command(
 
         if speech_started and last_active_elapsed is not None:
             trailing = elapsed - last_active_elapsed
-            if trailing >= COMMAND_INITIAL_GRACE_SECONDS:
+            # Quiet, tentative or intermittent speech gets a longer pause budget.
+            pause = COMMAND_INITIAL_GRACE_SECONDS
+            if speech_detected_chunks <= 5 or rms_active_chunks * CHUNK_SECONDS < last_active_elapsed * 0.62:
+                pause = max(pause, env_float("COMMAND_HESITATION_SECONDS", 1.15))
+            if trailing >= pause:
                 break
 
         if recognizer.is_endpoint(stream) and (speech_started or last_text):
@@ -1119,7 +1175,6 @@ def listen_command(
         )
         final_text = ""
     del stream
-    gc.collect()
     log(
         "asr finished: "
         f"text='{final_text}' speech_started={speech_started} max_rms={max_rms:.4f} "
@@ -1129,23 +1184,17 @@ def listen_command(
     return final_text
 
 
-def ask_core(text: str) -> dict[str, Any]:
+def ask_core(text: str, previous=None, emotion=None) -> dict[str, Any]:
     response = service_http_client().post(
-        CORE_URL, json={"message": text}, timeout=CORE_REQUEST_TIMEOUT_SECONDS
+        CORE_URL, json={"message": text, "previous": previous, "emotion": emotion},
+        timeout=CORE_REQUEST_TIMEOUT_SECONDS
     )
     response.raise_for_status()
-    data: dict[str, Any] = response.json()
-    return data
+    return response.json()
 
 
 def is_session_end(command: str) -> bool:
-    # 退出词必须占据输入的主体：整句以外最多允许 2 个字的语气/称呼修饰
-    # （"退下吧"、"那再见"），避免"怎么跟朋友说再见"这类长句被误判为退出。
-    normalized = re.sub(r"[\s，。！？,.!?]", "", command)
-    return any(
-        phrase in normalized and len(normalized) <= len(phrase) + 2
-        for phrase in SESSION_END_PHRASES
-    )
+    return matches_session_end(command, SESSION_END_PHRASES)
 
 
 def handle_conversation_turn(
@@ -1153,7 +1202,10 @@ def handle_conversation_turn(
     command: str,
     voice: TextToSpeech,
     display: DisplayClient,
+    session: dict[str, Any] | None = None,
+    emotion: str | None = None,
 ) -> bool:
+    session = session if session is not None else {}
     if is_session_end(command):
         log(f"session end command: {command}")
         speak_pausing_input(audio, SESSION_END_RESPONSE, voice, display)
@@ -1163,7 +1215,7 @@ def handle_conversation_turn(
     log(f"recognized command: {command}")
     display.set_state("thinking", command)
     try:
-        core_result = ask_core(command)
+        core_result = ask_core(command, session.get("previous"), emotion)
     except Exception as exc:
         log(f"core request failed: {exc}", level="warning")
         display.set_state("error", "core unavailable")
@@ -1179,6 +1231,10 @@ def handle_conversation_turn(
         display.set_state("idle")
         return False
 
+    if route in {"local", "online", "fixed_qa", "fixed_qa_intent"} and not core_result.get("action"):
+        session["previous"] = {"question": command[:180], "answer": answer[:200]}
+    else:
+        session.clear()
     log(f"answer: {answer}")
     speech_answer = spoken_text(answer)
     if speech_answer != answer:
