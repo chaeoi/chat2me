@@ -14,6 +14,7 @@ from test_motion_integration import ROOT, core, load_module, run
 @pytest.fixture
 def voice(core, monkeypatch):
     module = load_module("review_voice", ROOT / "runtime/shared/voice.py")
+    monkeypatch.setattr(sys.modules["app"], "__path__", [str(ROOT / "services/tts/app")], raising=False)
     monkeypatch.setattr(sys.modules["app"], "voice", module, raising=False)
     return module
 

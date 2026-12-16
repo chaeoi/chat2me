@@ -295,7 +295,9 @@ ASR_PREROLL_SECONDS=0.5
 
 默认一到两句口语回答，尽量控制在 50 字以内。语音上限 180 字，播放超时 90 秒。
 
-ReSpeaker 播放设备为 `plughw:ArrayUAC10,0`，麦克风相对机器人向左偏90度：`RESPEAKER_DOA_FRONT_OFFSET_DEGREES=90`。已按最大音量设置归一化目标和峰值上限为0 dBFS、最大增益1000，实际增益仍受峰值限制。
+ReSpeaker 播放设备为 `plughw:ArrayUAC10,0`，麦克风相对机器人向左偏90度：`RESPEAKER_DOA_FRONT_OFFSET_DEGREES=90`。MeloTTS 与 Edge TTS 按相同的感知响度目标处理每段语音，保留原始采样率和时长。详见[实测对比](benchmarks/tts-leveling.md)。
+
+已有部署可在主机运行配置中用 `TTS_TARGET_LUFS=-15.0` 替换旧的 `TTS_TARGET_RMS_DBFS`，并设置 `TTS_PEAK_LIMIT_DBFS=-1.5`、`TTS_NORMALIZE_MAX_GAIN=24.0`。重启 TTS 服务后生效。负值越接近零，目标响度越高。峰值参数限制 PCM 采样点。设为 `TTS_NORMALIZE_ENABLED=0` 可以关闭响度处理。
 
 开机后麦克风尚未就绪或 USB 重新连接时，Speech 会在关闭旧录音流后刷新 PortAudio 的设备列表，并重新打开配置的输入设备。录音恢复后 `/state` 会清除 `audio input unavailable` 错误，回到 `idle`。
 

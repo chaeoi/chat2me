@@ -139,7 +139,7 @@ COPY runtime/entrypoints/lib.sh /entrypoint-lib.sh
 COPY runtime/entrypoints/audio.sh /audio.sh
 COPY runtime/shared/common.py ./app/common.py
 COPY runtime/shared/voice.py ./app/voice.py
-COPY services/tts/app/main.py ./app/main.py
+COPY services/tts/app/main.py services/tts/app/loudness.py ./app/
 RUN chmod +x /audio.sh
 
 ENV PYTHONPATH=/opt/MeloTTS
