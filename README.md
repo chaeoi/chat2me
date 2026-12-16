@@ -97,7 +97,7 @@ Compose 服务：
 4. 快速命中时由 `execute_fixed_item` 返回应答；若包含 `action`，Core 在发送响应后通过后台任务向 Unix socket 派发动作。
 5. 本地模式默认启用 `DIALOGUE_SINGLE_PASS=1`。未命中快速规则时，Core 请求 `/dialogue`，一次推理得到路线、语气和答案。关闭开关、在线模式或结构化响应无效时，走原有 `/intent` 和 `/chat`。
 6. 意图分类返回 `fixed_qa` 时，只允许选择不带动作的普通固定问答；动作条目不进入分类目录，也不会通过分类结果触发。
-7. Core 处理阻断、方向和告别。语音会话只保留上一轮有效问答用于追问。
+7. Core 处理阻断、方向和告别。在线结构化对话保留本次唤醒内最近八轮有效问答，本地模型使用上一轮。
 8. 普通聊天同时携带机器人身份、固定资料和回复风格；LLM 输出仍会经过一次安全关键词过滤。
 
 意图目录来自 `profile.yaml` 的 `intent_router` 和不带动作的 `fixed_qa[*].intent`。分类默认与聊天共用 4B 模型，使用 JSON schema 约束输出，并预留独立的上下文和输出预算。目录包含固定答案，只有能完整回答当前问题时才允许命中。动作只由配置中的明确整句匹配触发，避免“不要点头”、假设句或模型误判变成实际动作。“你能帮我点个头吗”等允许的口语变体需要列入动作条目的 `patterns`。
@@ -159,9 +159,9 @@ socket 文件路径仍由 `runtime.env` 中的 `MOTION_SOCKET` 指定，代码�
 `chat2me-llm` 支持两种模式：
 
 - `LLM_ENGINE=ollama` 或 `local`：直接调用本地 Ollama。
-- `LLM_ENGINE=online`：后台探测在线 OpenAI-compatible 接口；在线可用时走在线模型，请求失败或不可达时回落到 `OLLAMA_MODEL`。
+- `LLM_ENGINE=online`：优先请求在线 OpenAI-compatible 接口，失败时回落到 `OLLAMA_MODEL`。
 
-单次推理使用 `OLLAMA_MODEL`。兼容模式下的独立意图分类仍用本地 `INTENT_MODEL`。
+本地单次推理使用 `OLLAMA_MODEL`，启用在线结构化对话时使用 `LLM_MODEL`。兼容模式下的独立意图分类仍用本地 `INTENT_MODEL`。
 
 ### ASR 和 TTS
 
@@ -258,16 +258,27 @@ LLM_MAX_TOKENS=384
 CORE_REQUEST_TIMEOUT_SECONDS=210
 ```
 
-在线 LLM 配置：
+### 在线语音对话
+
+使用支持 Responses 和结构化输出的模型时，在运行配置中启用以下选项。将 `LLM_MODEL` 换成实际可用的模型标识。
 
 ```env
 LLM_ENGINE=online
 LLM_ONLINE_PROVIDER=openai
-LLM_BASE_URL=https://api.openai.com/v1
-LLM_MODEL=gpt-5-mini
-LLM_API_KEY=sk-...
-OLLAMA_MODEL=qwen3:4b-instruct
+LLM_MODEL=your-model
+LLM_REASONING_EFFORT=medium
+LLM_RESPONSES_DIALOGUE=1
+DIALOGUE_SINGLE_PASS=1
+INTENT_CLASSIFIER_ENABLED=1
+LLM_ONLINE_TIMEOUT_SECONDS=15
+LLM_MAX_TOKENS_FIELD=
+LLM_BASE_URL=
+LLM_API_KEY=
 ```
+
+在主机的 `/opt/chat2me/data/config/runtime.env` 填写 `LLM_BASE_URL` 和 `LLM_API_KEY`。Responses 模式填写以 `/responses` 结尾的完整 HTTPS 地址，密钥直接填令牌值。修改后重启 `chat2me-llm`。各服务共享该配置目录，请限制文件的读取权限，并让仓库模板中的这两项保持空白。使用 Chat Completions 接口时将 `LLM_RESPONSES_DIALOGUE` 设为 0 并填写相应的接口地址。
+
+一次在线请求返回路由、语气和回答。服务等到回答完整并经过输出检查后才开始合成，失败时尝试本地 Ollama。同次唤醒最多携带最近八轮问答，当前问题和这些上下文会发送给在线模型。请求设置 `store=false`，上游的数据保留行为取决于实际服务。结束会话后不再传递前一会话的上下文。动作仍由当前语句的本地规则决定。
 
 语音识别配置：
 
@@ -451,9 +462,9 @@ DISPLAY_SERIAL_BAUD=115200
 ## 运行注意
 
 - `docker-compose.yml` 默认使用 ARM64 镜像，LLM/TTS 服务启用 NVIDIA runtime。
-- `chat2me-speech` 需要访问 `/dev/snd`、`/dev/bus/usb` 和宿主机 ALSA 配置。`AUDIO_OUTPUT_DEVICE=auto` 优先使用可用的宿主 PulseAudio，否则使用 ALSA `default`；也可显式指定 ALSA 设备。设为 `pulse` 时要求宿主 PulseAudio 可用。
+- `chat2me-speech` 需要访问 `/dev/snd`、`/dev/bus/usb` 和宿主机 ALSA 配置。默认 Compose 使用 ALSA，可通过 `AUDIO_OUTPUT_DEVICE` 指定声卡。使用宿主机 PulseAudio 时需自行配置连接和认证。
 - `chat2me-relay` 挂载 `/dev` 到 `/host-dev`，用于查找 ESP32 或其他串口外设；不启动 Relay 不影响语音主链路。
-- 在线 LLM/TTS 的可达性由服务后台探活维护，请求路径使用最近一次探活状态。
+- 在线 LLM 的后台探活用于诊断，实际请求失败时回落到本地模型。在线 TTS 继续使用探活与冷却状态。
 - `config/*` 只影响新初始化部署；已经运行过的机器请改 `data/config/*`。
 
 ## 参考

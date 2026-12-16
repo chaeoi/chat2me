@@ -122,8 +122,6 @@ services:
       - /opt/chat2me/data/log:/app/log
       - /dev/snd:/dev/snd
       - /dev/bus/usb:/dev/bus/usb
-      - /run/user:/host-run/user:ro
-      - /home:/host-home:ro
       - /etc/asound.conf:/etc/asound.conf:ro
     depends_on:
       chat2me-core:

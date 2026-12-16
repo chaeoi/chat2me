@@ -1185,9 +1185,9 @@ def listen_command(
     return final_text
 
 
-def ask_core(text: str, previous=None, emotion=None) -> dict[str, Any]:
+def ask_core(text: str, previous=None, emotion=None, history=None) -> dict[str, Any]:
     response = service_http_client().post(
-        CORE_URL, json={"message": text, "previous": previous, "emotion": emotion},
+        CORE_URL, json={"message": text, "previous": previous, "emotion": emotion, "history": history or []},
         timeout=CORE_REQUEST_TIMEOUT_SECONDS
     )
     response.raise_for_status()
@@ -1216,7 +1216,7 @@ def handle_conversation_turn(
     log(f"recognized command: {command}")
     display.set_state("thinking", command)
     try:
-        core_result = ask_core(command, session.get("previous"), emotion)
+        core_result = ask_core(command, session.get("previous"), emotion, session.get("history"))
     except Exception as exc:
         log(f"core request failed: {exc}", level="warning")
         display.set_state("error", "core unavailable")
@@ -1232,12 +1232,15 @@ def handle_conversation_turn(
         display.set_state("idle")
         return False
 
+    speech_answer = spoken_text(answer)
     if route in {"local", "online", "fixed_qa", "fixed_qa_intent"} and not core_result.get("action"):
-        session["previous"] = {"question": command[:180], "answer": answer[:200]}
-    elif route != "repeat":
+        # Keep only replies that passed the output filters and were selected for speech.
+        turn = {"question": command[:180], "answer": speech_answer[:400]}
+        session["previous"] = turn
+        session["history"] = [*session.get("history", []), turn][-8:]
+    elif route not in {"repeat", "continue", "clarification"}:
         session.clear()
     log(f"answer: {answer}")
-    speech_answer = spoken_text(answer)
     if speech_answer != answer:
         log(f"answer shortened for speech: {speech_answer}")
     speak_pausing_input(audio, speech_answer, voice, display, expression=expression)

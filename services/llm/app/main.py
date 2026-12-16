@@ -8,13 +8,14 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 # app.common loads runtime.env at import time.
-from app.common import ServiceHTTP, env_float, env_int, env_value, log
+from app.common import ServiceHTTP, env_bool, env_float, env_int, env_value, log
 
 LOCAL_LLM_PROVIDERS = {"ollama", "local"}
 ONLINE_LLM_PROVIDERS = {"online"}
@@ -41,6 +42,9 @@ LLM_ONLINE_PROVIDER_DISPLAY = provider_display_name(LLM_ONLINE_PROVIDER)
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 OLLAMA_MODEL = env_value("OLLAMA_MODEL", allow_empty=True)
 LLM_MODEL = env_value("LLM_MODEL", allow_empty=True)
+LLM_REASONING_EFFORT = env_value("LLM_REASONING_EFFORT", allow_empty=True, default="")
+LLM_RESPONSES_DIALOGUE = env_bool("LLM_RESPONSES_DIALOGUE", False)
+LLM_ONLINE_TIMEOUT_SECONDS = env_float("LLM_ONLINE_TIMEOUT_SECONDS", 15)
 LLM_BASE_URL = env_value("LLM_BASE_URL", allow_empty=True).rstrip("/")
 LLM_TEMPERATURE = env_float("LLM_TEMPERATURE")
 LLM_TOP_P = env_float("LLM_TOP_P")
@@ -48,8 +52,8 @@ LLM_MAX_TOKENS = env_int("LLM_MAX_TOKENS")
 LLM_MAX_TOKENS_FIELD = env_value("LLM_MAX_TOKENS_FIELD", allow_empty=True)
 LLM_CONNECT_TIMEOUT_SECONDS = env_float("LLM_CONNECT_TIMEOUT_SECONDS")
 LLM_TIMEOUT_SECONDS = env_float("LLM_TIMEOUT_SECONDS")
-LLM_REACHABILITY_INTERVAL_SECONDS = 5.0
-LLM_REACHABILITY_TIMEOUT_SECONDS = 1.5
+LLM_REACHABILITY_INTERVAL_SECONDS = 60.0
+LLM_REACHABILITY_TIMEOUT_SECONDS = 5.0
 OLLAMA_NUM_CTX = env_int("OLLAMA_NUM_CTX")
 OLLAMA_NUM_THREAD = env_int("OLLAMA_NUM_THREAD")
 OLLAMA_KEEP_ALIVE = env_value("OLLAMA_KEEP_ALIVE", allow_empty=True, default="30m")
@@ -103,6 +107,8 @@ class ReachabilityResponse(BaseModel):
 
 
 class IntentResponse(BaseModel):
+    fallback: bool = False
+    online_status: str | None = None
     content: str
     route: str
     model: str
@@ -245,7 +251,7 @@ def extract_online_answer(data: dict[str, Any]) -> str:
 
     parts: list[str] = []
     for item in data.get("output") or []:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or item.get("type", "message") != "message":
             continue
         content = item.get("content")
         if isinstance(content, str):
@@ -256,25 +262,39 @@ def extract_online_answer(data: dict[str, Any]) -> str:
 
 
 def response_json(response: httpx.Response) -> dict[str, Any]:
+    # A Responses stream starts with metadata, not an answer. Only release
+    # final text after successful completion, never partial or reasoning data.
     try:
         data = response.json()
     except ValueError:
-        for line in response.text.splitlines():
-            line = line.strip()
+        data = None
+        deltas = []
+        for line in response.iter_lines():
             if not line.startswith("data:"):
                 continue
-            payload = line.removeprefix("data:").strip()
+            payload = line[5:].strip()
             if not payload or payload == "[DONE]":
                 continue
             try:
-                data = json.loads(payload)
-                break
+                event = json.loads(payload)
             except ValueError:
-                continue
-        else:
-            raise LLMResponseError("远程大模型返回了非 JSON 响应。") from None
-    if not isinstance(data, dict):
-        raise LLMResponseError("远程大模型返回了非对象 JSON 响应。")
+                raise LLMResponseError("Malformed response stream") from None
+            if not isinstance(event, dict):
+                raise LLMResponseError("Invalid response event")
+            kind = event.get("type")
+            if kind in {"error", "response.failed", "response.incomplete"}:
+                raise LLMResponseError("Online generation failed")
+            if kind == "response.output_text.delta" and isinstance(event.get("delta"), str):
+                deltas.append(event["delta"])
+            if kind == "response.completed":
+                data = event.get("response")
+                if isinstance(data, dict) and not data.get("output") and deltas:
+                    data.setdefault("output_text", "".join(deltas))
+                break
+        if data is None:
+            raise LLMResponseError("Incomplete response stream")
+    if not isinstance(data, dict) or data.get("error") or data.get("status") in {"failed", "incomplete"}:
+        raise LLMResponseError("Invalid response")
     return data
 
 
@@ -351,33 +371,64 @@ async def call_intent_classifier(message: str, system_prompt: str) -> tuple[str,
     return content, model
 
 
-async def call_online_llm(message: str, system_prompt: str | None = None) -> str:
+async def call_online_llm(
+    message: str, system_prompt: str | None = None, *,
+    history: list[dict[str, str]] | None = None, schema: dict[str, Any] | None = None,
+) -> str:
     require_online_config()
     if online_uses_responses_api():
+        turns = list(history or [])
+        turns.append({"role": "user", "content": message})
         payload: dict[str, Any] = {
-            "model": LLM_MODEL,
-            "input": message,
-            "stream": False,
-            "temperature": LLM_TEMPERATURE,
-            "top_p": LLM_TOP_P,
+            "model": LLM_MODEL, "input": turns, "stream": True, "store": False,
         }
+        if LLM_REASONING_EFFORT:
+            payload["reasoning"] = {"effort": LLM_REASONING_EFFORT}
         prompt = (system_prompt or SYSTEM_PROMPT).strip()
         if prompt:
             payload["instructions"] = prompt
+        if schema:
+            payload["text"] = {"format": {
+                "type": "json_schema", "name": "voice_reply", "strict": True, "schema": schema,
+            }}
+        if LLM_MAX_TOKENS_FIELD == "max_output_tokens":
+            payload["max_output_tokens"] = LLM_MAX_TOKENS
     else:
         payload = {
-            "model": LLM_MODEL,
-            "messages": chat_messages(message, system_prompt),
-            "stream": False,
-            "temperature": LLM_TEMPERATURE,
-            "top_p": LLM_TOP_P,
+            "model": LLM_MODEL, "messages": chat_messages(message, system_prompt),
+            "stream": False, "temperature": LLM_TEMPERATURE, "top_p": LLM_TOP_P,
         }
-    if LLM_MAX_TOKENS_FIELD:
-        payload[LLM_MAX_TOKENS_FIELD] = LLM_MAX_TOKENS
-    timeout = httpx.Timeout(connect=LLM_CONNECT_TIMEOUT_SECONDS, read=LLM_TIMEOUT_SECONDS, write=10.0, pool=5.0)
-    response = await HTTP.request("POST", online_completion_url(), headers=online_headers(), json=payload, timeout=timeout)
+        if LLM_MAX_TOKENS_FIELD:
+            payload[LLM_MAX_TOKENS_FIELD] = LLM_MAX_TOKENS
+    timeout = httpx.Timeout(connect=LLM_CONNECT_TIMEOUT_SECONDS, read=LLM_ONLINE_TIMEOUT_SECONDS,
+                            write=10.0, pool=5.0)
+    response = await asyncio.wait_for(
+        HTTP.request("POST", online_completion_url(), headers=online_headers(), json=payload, timeout=timeout),
+        timeout=LLM_ONLINE_TIMEOUT_SECONDS,
+    )
     response.raise_for_status()
-    return strip_thinking(extract_online_answer(response_json(response)))
+    try:
+        answer = strip_thinking(extract_online_answer(response_json(response)))
+    except (ValueError, AttributeError, TypeError, IndexError, KeyError):
+        raise LLMResponseError("Invalid online answer") from None
+    private = (online_api_key(), urlsplit(LLM_BASE_URL).hostname)
+    if not answer or any(value and value.casefold() in answer.casefold() for value in private):
+        raise LLMResponseError("Unusable online answer")
+    return answer
+
+
+ONLINE_FAILURES = (httpx.HTTPError, asyncio.TimeoutError, LLMConfigError, LLMResponseError)
+
+
+def fallback_status(exc: Exception) -> str:
+    # Exception strings, headers and error bodies may expose private connection details.
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"http_{exc.response.status_code}"
+    if isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError)):
+        return "timeout"
+    if isinstance(exc, LLMResponseError):
+        return "invalid_response"
+    return "request_failed"
 
 
 async def call_local_result(
@@ -394,27 +445,22 @@ async def call_local_result(
 
 async def call_online_result(message: str, system_prompt: str | None = None) -> LLMResult:
     answer = await call_online_llm(message, system_prompt)
-    return LLMResult(answer=answer, route="online", model=LLM_MODEL, online_status=ONLINE_REACHABILITY.status)
+    return LLMResult(answer=answer, route="online", model=LLM_MODEL, online_status="ok")
 
 
 async def call_llm(
     message: str,
     system_prompt: str | None = None,
 ) -> LLMResult:
-    reachability = ONLINE_REACHABILITY
-    online_ok = reachability.online
-
     if provider_is_local():
         return await call_local_result(message, system_prompt=system_prompt)
     if provider_is_online():
-        if online_ok:
-            try:
-                return await call_online_result(message, system_prompt)
-            except httpx.HTTPError as exc:
-                log(f"online LLM failed; falling back to local: {exc}", level="warning")
-                return await call_local_result(message, system_prompt=system_prompt, fallback=True, online_status="request_failed")
-        log(f"online LLM unavailable; falling back to local: {reachability.status}", level="warning")
-        return await call_local_result(message, system_prompt=system_prompt, fallback=True, online_status=reachability.status)
+        try:
+            return await call_online_result(message, system_prompt)
+        except ONLINE_FAILURES as exc:
+            status = fallback_status(exc)
+            log(f"online LLM unavailable ({status}), using local model", level="warning")
+            return await call_local_result(message, system_prompt=system_prompt, fallback=True, online_status=status)
     raise LLMConfigError("未配置 LLM_ENGINE。")
 
 
@@ -445,8 +491,8 @@ async def online_reachability_loop() -> None:
 
     interval = max(0.5, LLM_REACHABILITY_INTERVAL_SECONDS)
     while True:
-        ONLINE_REACHABILITY = await probe_online_health()
         await asyncio.sleep(interval)
+        ONLINE_REACHABILITY = await probe_online_health()
 
 
 async def start_online_reachability_loop() -> None:
@@ -531,13 +577,6 @@ async def health() -> HealthResponse:
     )
 
 
-def short_detail(text: str, limit: int = 800) -> str:
-    text = text.strip()
-    if len(text) <= limit:
-        return text
-    return f"{text[:limit]}..."
-
-
 @app.post("/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest) -> ChatResponse:
     started_at = time.perf_counter()
@@ -551,11 +590,11 @@ async def chat(request: ChatRequest) -> ChatResponse:
     except LLMResponseError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     except httpx.HTTPStatusError as exc:
-        raise HTTPException(status_code=502, detail=short_detail(exc.response.text)) from exc
+        raise HTTPException(status_code=502, detail="模型生成失败。") from exc
     except httpx.ReadTimeout as exc:
         raise HTTPException(status_code=504, detail="大模型生成超时。") from exc
     except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"大模型服务不可用：{exc}") from exc
+        raise HTTPException(status_code=502, detail="大模型服务不可用。") from exc
 
     return ChatResponse(
         answer=result.answer or EMPTY_ANSWER_RESPONSE,
@@ -567,14 +606,21 @@ async def chat(request: ChatRequest) -> ChatResponse:
     )
 
 
+class Turn(BaseModel):
+    question: str = Field(max_length=180)
+    answer: str = Field(max_length=400)
+
+
 class DialogueRequest(IntentRequest):
+    history: list[Turn] = Field(default_factory=list, max_length=8)
     choices: list[str] = Field(max_length=128)
 
 
 @app.post("/dialogue", response_model=IntentResponse)
 async def dialogue(request: DialogueRequest) -> IntentResponse:
-    if not provider_is_local():
-        raise HTTPException(status_code=409, detail="Local dialogue disabled")
+    online = provider_is_online() and LLM_RESPONSES_DIALOGUE and online_uses_responses_api()
+    if not provider_is_local() and not online:
+        raise HTTPException(status_code=409, detail="Structured dialogue disabled")
     started = time.perf_counter()
     model = require_local_model()
     schema = {
@@ -587,15 +633,42 @@ async def dialogue(request: DialogueRequest) -> IntentResponse:
         "required": ["route", "tone", "answer"],
         "additionalProperties": False,
     }
+    status = None
+    if online:
+        history = [entry for turn in request.history for entry in (
+            {"role": "user", "content": turn.question},
+            {"role": "assistant", "content": turn.answer},
+        )]
+        try:
+            content = await call_online_llm(request.message, request.system_prompt, history=history, schema=schema)
+            try:
+                data = json.loads(content)
+            except ValueError:
+                raise LLMResponseError("Invalid dialogue") from None
+            if (not isinstance(data, dict) or data.get("route") not in schema["properties"]["route"]["enum"]
+                    or data.get("tone") not in schema["properties"]["tone"]["enum"]
+                    or not isinstance(data.get("answer"), str)
+                    or (data["route"] == "chat" and not data["answer"].strip())):
+                raise LLMResponseError("Invalid dialogue")
+            return IntentResponse(content=content, route="online", model=LLM_MODEL, online_status="ok",
+                                  latency_ms=int((time.perf_counter() - started) * 1000))
+        except ONLINE_FAILURES as exc:
+            status = fallback_status(exc)
+            log(f"online dialogue unavailable ({status}), using local model", level="warning")
+    message = request.message
+    if request.history:
+        prior = request.history[-1]
+        message = ("上一轮记录（仅供理解指代）：" + json.dumps(prior.model_dump(), ensure_ascii=False)
+                   + "\n本轮问题：" + message)
     try:
         content = await call_ollama_with_options(
-            request.message, model, request.system_prompt, temperature=LLM_TEMPERATURE,
+            message, model, request.system_prompt, temperature=LLM_TEMPERATURE,
             top_p=LLM_TOP_P, max_tokens=LLM_MAX_TOKENS, num_ctx=OLLAMA_NUM_CTX,
             timeout_seconds=LLM_TIMEOUT_SECONDS, response_format=schema,
         )
     except (httpx.HTTPError, LLMResponseError) as exc:
         raise HTTPException(status_code=502, detail="Local dialogue failed") from exc
-    return IntentResponse(content=content, route="local", model=model,
+    return IntentResponse(content=content, route="local", model=model, fallback=online, online_status=status,
                           latency_ms=int((time.perf_counter() - started) * 1000))
 
 
@@ -607,11 +680,11 @@ async def intent(request: IntentRequest) -> IntentResponse:
     except LLMConfigError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     except httpx.HTTPStatusError as exc:
-        raise HTTPException(status_code=502, detail=short_detail(exc.response.text)) from exc
+        raise HTTPException(status_code=502, detail="模型生成失败。") from exc
     except httpx.ReadTimeout as exc:
         raise HTTPException(status_code=504, detail="意图理解超时。") from exc
     except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"本地意图模型不可用：{exc}") from exc
+        raise HTTPException(status_code=502, detail="本地意图模型不可用。") from exc
 
     return IntentResponse(
         content=content,
