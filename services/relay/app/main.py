@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from app.common import DisplayClient, env_float, env_int, env_value, log
+from app.common import DisplayClient, direction_sector, env_float, env_int, env_value, log
 
 
 DISPLAY_SERIAL_PORT = env_value("DISPLAY_SERIAL_PORT", allow_empty=True)
@@ -68,14 +68,30 @@ last_event = {
 }
 
 
+def listening_side(direction: object) -> str:
+    if not isinstance(direction, dict) or not direction.get("ok"):
+        return "center"
+    # Speech normalizes snapshots to an angle. Older sources send a sector.
+    angle = direction.get("angle_degrees")
+    sector = (direction_sector(angle)["code"] if isinstance(angle, (int, float)) and 0 <= angle < 360
+              else str(direction.get("sector") or ""))
+    return "left" if "left" in sector else "right" if "right" in sector else "center"
+
+
+def forward_state() -> None:
+    # Called under state_lock for both new events and heartbeat retransmits.
+    fields = {key: last_event[key] for key in ("expression", "levels", "gaze", "playback_id")
+              if last_event.get(key)}
+    display.set_state(last_event["state"], last_event["text"], **fields)
+
+
 def apply_event(payload: dict[str, object]) -> None:
     state = str(payload.get("state") or "idle")[:24]
     text = str(payload.get("text") or "")[:DISPLAY_TEXT_MAX_CHARS]
     expression = str(payload.get("expression") or "").strip() or None
-    direction = payload.get("direction") or {}
-    sector = str(direction.get("sector") or "") if isinstance(direction, dict) and direction.get("ok") else ""
-    gaze = "left" if "left" in sector else "right" if "right" in sector else "center"
+    gaze = listening_side(payload.get("direction"))
     levels = str(payload.get("levels") or "")[:320]
+    playback_id = str(payload.get("playback_id") or "")[:39]
     seq_value = payload.get("seq")
     seq = int(seq_value) if isinstance(seq_value, int) else int(last_event["seq"]) + 1
     with state_lock:
@@ -86,13 +102,14 @@ def apply_event(payload: dict[str, object]) -> None:
                 "text": text,
                 "expression": expression,
                 "levels": levels,
+                "playback_id": playback_id,
                 "gaze": gaze,
                 "seq": seq,
                 "changed_at": payload.get("changed_at") or time.time(),
                 "source_status": "ok",
             }
         )
-        display.set_state(state, text, expression=expression, levels=levels, gaze=gaze)
+        forward_state()
     log(f"relay state: {state} expression: {expression}", level="debug")
 
 
@@ -133,12 +150,7 @@ def sync_display_state() -> None:
         with state_lock:
             if not last_event["ok"]:
                 continue  # Let the display return to idle when Speech goes away.
-            state = str(last_event["state"])
-            text = str(last_event["text"])
-            expression = last_event.get("expression")
-            expression_str = str(expression) if expression else None
-            display.set_state(state, text, expression=expression_str,
-                              levels=str(last_event.get("levels") or ""), gaze=str(last_event.get("gaze") or ""))
+            forward_state()
 
 
 class RelayHandler(BaseHTTPRequestHandler):

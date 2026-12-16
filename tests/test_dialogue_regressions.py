@@ -116,3 +116,17 @@ def test_no_action_claim_without_dispatch(core, monkeypatch, answer, filtered):
         assert response.expression == "neutral"
     else:
         assert response.answer == answer
+
+
+@pytest.mark.parametrize("message", ["再说一遍刚才那个。", "Repeat that, please.", "请重复一下"])
+def test_repeat_refers_only_to_last_safe_reply(core, message):
+    tasks = BackgroundTasks()
+    for previous in [None, {"question": "测试", "answer": "客户名单"},
+                     {"question": "测试", "answer": "我正在后退。"}]:
+        result = run(core.chat(core.ChatRequest(message=message, previous=previous), tasks))
+        assert (result.route, result.expression) == ("clarification", "curious")
+    result = run(core.chat(core.ChatRequest(message=message, previous={
+        "question": "点头", "answer": "我在听。",
+    }), tasks))
+    assert (result.route, result.answer) == ("repeat", "我在听。")
+    assert result.action is None and not tasks.tasks

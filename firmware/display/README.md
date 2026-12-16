@@ -16,12 +16,27 @@ Supported states:
 - `speaking`
 - `error`
 
-The display draws the face locally. A line must fit in 1023 bytes before the newline. USB packets may split a message. The receiver discards oversized lines and resumes on the next line.
+The display draws status symbols locally in the existing 272 x 192 refresh region. A line must fit in 1023 bytes before the newline. USB packets may split a message. The receiver discards oversized lines and resumes on the next line.
 
-- `expression` supports `neutral`, `happy`, `gentle`, `curious` and `surprised`. The latter two share the raised eyebrow animation.
+- Idle shows a floating crescent and clouds. Listening follows the speaker with a microphone and sound waves. Thinking uses three moving dots inside a speech bubble. Errors show a red stop sign.
+- Normal speech uses a waveform. The speaking tones `curious`, `confused`, `surprised`, `happy`, `gentle` and `celebrate` show an exclamation, a question mark, a lightning bolt, a star, a heart and a party horn respectively.
+- Chinese captions describe the activity. The panel updates the caption on a state or tone change. Each refresh uses one timestamp and loudness sample across all LVGL strips.
+- `playback_id` identifies a new audio segment. Distinct segments with identical loudness data restart their envelope. Repeated heartbeats keep the same ID and playback position.
 - `levels` contains up to 320 loudness digits from 0 to 9, one per 50 ms of mono PCM. Repeated heartbeats keep the current playback position.
-- `gaze` moves the eyes left, right or center while listening. Without a heartbeat the display returns to idle after six seconds. Thinking has a separate 15 second limit.
-- USB logs report frames, elapsed milliseconds, maximum refresh interval, average drawing time and refreshed pixels for continuous refresh windows. Idle blinking intentionally skips unchanged frames.
+- `gaze` moves the microphone left, right or center while listening. Without a heartbeat the display returns to idle after six seconds. Thinking has a separate 15 second limit.
+- USB logs report frames, elapsed milliseconds, maximum refresh interval, average drawing time and refreshed pixels for continuous refresh windows. Idle breathing runs at a lower cadence. Active symbols measured about 25 completed refreshes per second on the same hardware.
+
+## Preview
+
+Run from the repository root with a C++11 compiler, Python, NumPy and Pillow with WebP support.
+
+```bash
+python3 firmware/display/tools/preview.py
+```
+
+Open `build/status-animation/preview.html` to select an animation. The gallery and `overview.png` use the firmware's RGB565 rasterizer, logo and captions with simulated loudness and direction. The executable also checks geometry and compares full-frame vs. strip rendering.
+
+The checked-in masks in `main/status_labels.h` contain the existing logo and five captions rendered with Noto Sans CJK SC. To change the captions, edit `tools/labels.py` and run `python3 firmware/display/tools/labels.py /path/to/NotoSansCJK-Regular.ttc`. Firmware builds do not need a font installation.
 
 ## Build And Flash
 

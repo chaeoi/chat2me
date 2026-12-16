@@ -179,7 +179,7 @@ ESP32-S3 显示固件通过 USB Serial/JTAG 接收单行 JSON：
 {"state":"speaking","expression":"happy","levels":"0369410","gaze":"left"}
 ```
 
-[屏幕固件](firmware/display/README.md) 根据状态、语气、语音响度和方位在本地绘图。
+[屏幕固件](firmware/display/README.md) 根据状态、语气、语音响度和方位在本地绘图。待机显示月牙，倾听显示定向麦克风，思考显示跳点气泡。说话时按回复语气显示声波、感叹号、问号、闪电、星星、心形或礼花。相同响度的不同片段仍能重启动效。详见[实机测试](benchmarks/status-animation.md)。
 
 ## 快速启动
 

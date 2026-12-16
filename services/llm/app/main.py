@@ -581,7 +581,7 @@ async def dialogue(request: DialogueRequest) -> IntentResponse:
         "type": "object",
         "properties": {
             "route": {"type": "string", "enum": ["chat", "direction", "session_end", "blocked", *request.choices]},
-            "tone": {"type": "string", "enum": ["neutral", "happy", "curious", "gentle", "surprised"]},
+            "tone": {"type": "string", "enum": ["neutral", "happy", "curious", "gentle", "surprised", "confused", "celebrate"]},
             "answer": {"type": "string"},
         },
         "required": ["route", "tone", "answer"],

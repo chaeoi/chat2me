@@ -234,7 +234,7 @@ class DisplayClient:
         return port
 
     def set_state(self, state: str, text: str = "", expression: str | None = None,
-                  levels: str = "", gaze: str = "") -> None:
+                  levels: str = "", gaze: str = "", playback_id: str = "") -> None:
         if not self.enabled:
             return
         if time.monotonic() < self._disabled_until:
@@ -250,6 +250,8 @@ class DisplayClient:
             payload["levels"] = levels[:320]
         if gaze:
             payload["gaze"] = gaze
+        if playback_id:
+            payload["playback_id"] = playback_id[:39]
         # Bound escaped UTF-8 text independently of Python character count.
         if len(json.dumps(payload["text"], ensure_ascii=False).encode()) > 360:
             payload["text"] = ""

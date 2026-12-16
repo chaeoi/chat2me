@@ -961,7 +961,8 @@ def play_response(text: str, display: DisplayClient, expression: str | None) -> 
             pcm, rate = future.result()
             if i + 1 < len(parts):
                 future = pool.submit(prepare, parts[i + 1])
-            display.set_state("speaking", part, expression=expression, levels=mouth_levels(pcm, rate))
+            display.set_state("speaking", part, expression=expression, levels=mouth_levels(pcm, rate),
+                              playback_id=str(time.monotonic_ns()))
             if i == 0:
                 log(f"speech ready: first_pcm_ms={int(1000*(time.perf_counter()-start))} parts={len(parts)}")
             run_aplay(["aplay", "-q", "-D", OUTPUT_DEVICE, "-t", "raw", "-f", "S16_LE",
@@ -1233,7 +1234,7 @@ def handle_conversation_turn(
 
     if route in {"local", "online", "fixed_qa", "fixed_qa_intent"} and not core_result.get("action"):
         session["previous"] = {"question": command[:180], "answer": answer[:200]}
-    else:
+    elif route != "repeat":
         session.clear()
     log(f"answer: {answer}")
     speech_answer = spoken_text(answer)

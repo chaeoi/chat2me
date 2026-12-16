@@ -131,6 +131,7 @@ DEFAULT_INVALID_INPUT_UTTERANCES = (
     "en",
     "enen",
     "em",
+    "the",  # Isolated English article seen in short ASR noise bursts.
     "emm",
     "um",
     "uh",
@@ -681,7 +682,8 @@ async def route_intent(
         if request and not fixed_qa_subject_matches(fixed_qa_id, request):
             if re.search(r"实验室|中心|机构", request.message):
                 return ChatResponse(answer="你说的是江淮实验室吗？", route="clarification",
-                                    latency_ms=int((time.perf_counter() - started_at) * 1000))
+                                    latency_ms=int((time.perf_counter() - started_at) * 1000),
+                                    expression="curious")
             return None
         return await execute_fixed_item(
             item_id=fixed_qa_id,
@@ -729,7 +731,36 @@ SINGLE_PASS = (
     and env_value("LLM_ENGINE").strip().lower() in {"ollama", "local"}
     and INTENT_CLASSIFIER_ENABLED
 )
-EXPRESSIONS = {"neutral", "happy", "curious", "gentle", "surprised"}
+EXPRESSIONS = {"neutral", "happy", "curious", "gentle", "surprised", "confused", "celebrate"}
+
+
+def response_expression(request: ChatRequest, answer: str, model_expression: str | None, route: str) -> str:
+    if route in {"blocked_input", "blocked_intent", "blocked_output", "filtered_output", "invalid_input"}:
+        return "neutral"
+    if route == "clarification":
+        return "curious"
+    if re.search(r"不好笑|没意思|听不懂|你(?:说|答).{0,4}(?:不对|错了)|not funny|doesn.t make sense",
+                 request.message, re.I):
+        return "confused"
+    if re.search(r"(?:不要|不用|别|不想|停止).{0,6}笑话|(?:don't|do not|stop|no more).{0,16}jokes?\b",
+                 request.message, re.I):
+        return "neutral"
+    if re.search(r"不知道|不太清楚|不确定|没听清|没理解|不太明白|无法确认|not sure|don.t know|uncertain", answer, re.I):
+        return "confused"
+    if re.search(r"你指的是|你说的是.{0,12}吗|请.{0,6}(?:澄清|说明|再说一遍)|能.{0,6}再说一遍|could you clarify|what do you mean", answer, re.I):
+        return "curious"
+    # Preserve the model tone when the answer does not explicitly request clarification.
+    if model_expression in EXPRESSIONS and model_expression != "neutral":
+        return model_expression
+    if re.search(r"没想到|太意外|真惊讶|难以置信|wow|unexpected", answer, re.I):
+        return "surprised"
+    if re.search(r"恭喜|祝贺|congratulations|well done", answer, re.I):
+        return "celebrate"
+    if re.search(r"(?:讲|来|说|听).{0,4}笑话|逗我|让我笑|tell.{0,8}joke", request.message, re.I):
+        return "happy"
+    if request.emotion in {"sad", "angry"} or re.search(r"没关系|别担心|我在这里|陪着你|安慰|don.t worry", answer, re.I):
+        return "gentle"
+    return "neutral"
 
 
 def conversational_input(request: ChatRequest) -> str:
@@ -757,8 +788,10 @@ def dialogue_prompt() -> str:
         "地名、技术名词、负责人/主任是谁等未提供的资料选 chat，不知道就直说。"
         "例如，介绍合肥、不要退出、不要点头、江淮实验室主任是谁都选择 chat。"
         + json.dumps(answers, ensure_ascii=False, separators=(",", ":"))
-        + "\n仅 chat 填 answer，其余填空字符串。tone 为机器人回复语气，祝贺用 happy，"
-        "安慰用 gentle，好奇用 curious，惊讶用 surprised，其他用 neutral。"
+        + "\n仅 chat 填 answer，其余填空字符串。tone 用于屏幕状态动画。庆祝成功用 celebrate，"
+        "开心或讲笑话用 happy，安慰用 gentle，需要用户补充说明用 curious，"
+        "不确定、困惑或收到负面反馈用 confused，惊讶用 surprised，普通陈述用 neutral。"
+        "正常回答知识问题用 neutral，不要因为用户句子有问号就选 curious。"
         + "\n" + str(data.get("system_prompt", ""))
         + "\n以上回复风格仅用于 answer。默认一句口语短答，英文提问用英文回答。"
     )
@@ -866,6 +899,19 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks) -> ChatR
     normalized = normalize_for_match(message)
     if matches_session_end(message, SESSION_END_PHRASES):
         return await route_intent({"intent": "session_end"}, started_at, background_tasks)
+    if re.fullmatch(r"(?:请你|请|你)?(?:再(?:说|讲)一遍|重复(?:一下|一遍)?)(?:刚才(?:那个|那句|说的)?)?[吧啊]?"
+                    r"|(?:please)?(?:repeatthat|saythatagain)(?:please)?", normalized):
+        # A previous turn can also come from an external API client. Never
+        # re-route its question as a command or echo unfiltered text.
+        prior = request.previous.answer.strip() if request.previous else ""
+        if (prior and not contains_blocked_keyword(prior) and not contains_llm_leak(prior)
+                and not contains_unexecuted_action_claim(prior)):
+            return ChatResponse(answer=prior, route="repeat", expression="neutral",
+                                latency_ms=int((time.perf_counter() - started_at) * 1000))
+        return ChatResponse(answer=("What would you like me to repeat?" if normalized.isascii()
+                                    else "你想让我再说哪一句？"),
+                            route="clarification", expression="curious",
+                            latency_ms=int((time.perf_counter() - started_at) * 1000))
     if re.fullmatch(r"(?:我在你?的?(?:哪边|哪一边|哪个方向|什么方向)|我在你左边还是右边)", normalized):
         return await route_intent({"intent": "direction"}, started_at, background_tasks)
     if re.fullmatch(r"(?:请|你|请你)?(?:不要|别|不用|先别)(?:退出|结束|离开|走|退下)(?:对话|会话)?[了吧]?",
@@ -924,6 +970,5 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks) -> ChatR
         latency_ms=int((time.perf_counter() - started_at) * 1000),
         fallback=result.fallback,
         online_status=result.online_status,
-        expression=("neutral" if route in {"blocked_output", "filtered_output"}
-                    else result.expression or ("gentle" if request.emotion in {"sad", "angry"} else "neutral")),
+        expression=response_expression(request, answer, result.expression, route),
     )

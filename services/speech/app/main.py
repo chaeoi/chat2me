@@ -87,14 +87,37 @@ class SpeechState(DisplayClient):
     def __init__(self) -> None:
         super().__init__("", DISPLAY_SERIAL_BAUD)
         self.audio_source = None
+        self._error_until = 0.0
+        self._idle_timer: threading.Timer | None = None
 
     @property
     def enabled(self) -> bool:
         return True
 
-    def set_state(self, state: str, text: str = "", expression: str | None = None, levels: str = "") -> None:
-        text = text[:DISPLAY_TEXT_MAX_CHARS]
-        update_speech_state(state=state, text=text, expression=expression, levels=levels, force_seq=True)
+    def _finish_error(self) -> None:
+        with STATE_LOCK:
+            if self._idle_timer is threading.current_thread():
+                self._idle_timer = None
+                self.set_state("idle")
+
+    def set_state(self, state: str, text: str = "", expression: str | None = None,
+                  levels: str = "", playback_id: str = "") -> None:
+        with STATE_LOCK:
+            # Session cleanup immediately requests idle. Keep a failure visible
+            # without delaying microphone recovery or the next wake event.
+            remaining = self._error_until - time.monotonic()
+            if state == "idle" and remaining > 0:
+                if self._idle_timer is None:
+                    self._idle_timer = threading.Timer(remaining, self._finish_error)
+                    self._idle_timer.daemon = True
+                    self._idle_timer.start()
+                return
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            self._error_until = time.monotonic() + 1.5 if state == "error" else 0.0
+            update_speech_state(state=state, text=text[:DISPLAY_TEXT_MAX_CHARS], expression=expression,
+                                levels=levels, playback_id=playback_id, force_seq=True)
 
 
 class WakeHandler(BaseHTTPRequestHandler):
@@ -422,6 +445,7 @@ def update_speech_state(
     direction: dict[str, object] | None = None,
     force_seq: bool = False,
     levels: str | None = None,
+    playback_id: str | None = None,
 ) -> dict[str, object]:
     with STATE_LOCK:
         changed = force_seq
@@ -436,6 +460,9 @@ def update_speech_state(
             changed = True
         if levels is not None and CURRENT_STATE.get("levels") != levels:
             CURRENT_STATE["levels"] = levels
+            changed = True
+        if playback_id is not None and CURRENT_STATE.get("playback_id") != playback_id:
+            CURRENT_STATE["playback_id"] = playback_id[:39]
             changed = True
         if direction is not None:
             normalized = normalize_direction(direction)

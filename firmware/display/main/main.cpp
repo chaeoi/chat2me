@@ -13,7 +13,7 @@
 #include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
 #include "esp_system.h"
-#include "logo_mark_data.h"
+#include "status_animation.h"
 #include "lv_port.h"
 
 #define EXAMPLE_DISPLAY_ROTATION LV_DISP_ROT_NONE
@@ -49,7 +49,7 @@ static bool backlight_enabled = false;
 static char current_state[24] = "idle";
 static uint32_t state_changed_ms = 0;
 
-static lv_color_t color_bg = lv_color_hex(0x020607);
+static lv_color_t color_bg = lv_color_hex(status_art::background);
 
 extern "C" void app_main(void);
 void lv_port_init(void);
@@ -130,19 +130,6 @@ void lv_port_init(void)
     lvgl_disp = lvgl_port_add_disp(&disp_cfg);
 }
 
-static lv_obj_t *logo_img = NULL;
-static lv_img_dsc_t logo_dsc = {};
-static uint8_t *logo_pixels = NULL;
-static void fill_logo_pixels(void)
-{
-    uint16_t white = lv_color_white().full;
-    for (int i = 0; i < LOGO_MARK_WIDTH * LOGO_MARK_HEIGHT; i++) {
-        logo_pixels[i * LV_IMG_PX_SIZE_ALPHA_BYTE + 0] = (uint8_t)(white & 0xff);
-        logo_pixels[i * LV_IMG_PX_SIZE_ALPHA_BYTE + 1] = (uint8_t)((white >> 8) & 0xff);
-        logo_pixels[i * LV_IMG_PX_SIZE_ALPHA_BYTE + 2] = kLogoMarkAlpha[i];
-    }
-}
-
 static int smooth_follow(int current, int target, int divisor)
 {
     int delta = target - current;
@@ -156,170 +143,84 @@ static int smooth_follow(int current, int target, int divisor)
     return current + step;
 }
 
-static int wave_value(uint32_t now, uint32_t period_ms, int phase_deg, int amplitude)
-{
-    int angle = (int)((now * 360 / period_ms + phase_deg) % 360);
-    return lv_trigo_sin((int16_t)angle) * amplitude / LV_TRIGO_SIN_MAX;
-}
-
-// Keep animated pixels in a single 272 x 192 invalidation rectangle.
-static lv_obj_t *face;
+static StatusFrame frame = {};
+static status_art::Canvas canvas;
 static char tone[24] = "neutral";
 static char envelope[321] = "";
+static char playback_id[40] = "";
 static int gaze = 0, target_gaze = 0;
-static uint32_t heartbeat_ms = 0, audio_start_ms = 0;
-static int last_blink = -1;
+static uint32_t heartbeat_ms = 0, audio_start_ms = 0, visual_start_ms = 0;
+static uint32_t last_draw_ms = 0;
+static int visual_key = -1;
 
-static void stroke(lv_draw_ctx_t *ctx, int x, int y, int xx, int yy, int width, lv_color_t color)
+static DisplayState display_state()
 {
-    lv_draw_line_dsc_t d;
-    lv_draw_line_dsc_init(&d);
-    d.width = width;
-    d.color = color;
-    d.round_start = d.round_end = 1;
-    lv_point_t a = {(lv_coord_t)x, (lv_coord_t)y}, b = {(lv_coord_t)xx, (lv_coord_t)yy};
-    lv_draw_line(ctx, &d, &a, &b);
+    if (!strcmp(current_state,"listening")) return DisplayState::Listening;
+    if (!strcmp(current_state,"thinking")) return DisplayState::Thinking;
+    if (!strcmp(current_state,"speaking")) return DisplayState::Speaking;
+    if (!strcmp(current_state,"error")) return DisplayState::Error;
+    return DisplayState::Idle;
 }
 
-static void arc(lv_draw_ctx_t *ctx, int x, int y, int half, int height, int width, lv_color_t color)
+static DisplayTone display_tone()
 {
-    int px = x-half, py = y;
-    for (int i = -7; i <= 8; ++i) {
-        int nx = x + half*i/8, ny = y + height*(64-i*i)/64;
-        stroke(ctx, px, py, nx, ny, width, color);
-        px = nx;
-        py = ny;
-    }
+    if (!strcmp(tone,"happy")) return DisplayTone::Happy;
+    if (!strcmp(tone,"gentle")) return DisplayTone::Gentle;
+    if (!strcmp(tone,"curious")) return DisplayTone::Curious;
+    if (!strcmp(tone,"surprised")) return DisplayTone::Surprised;
+    if (!strcmp(tone,"confused")) return DisplayTone::Confused;
+    if (!strcmp(tone,"celebrate")) return DisplayTone::Celebrate;
+    return DisplayTone::Neutral;
 }
 
-static int blink_at(uint32_t now)
+static void paint_status(lv_event_t *event)
 {
-    int distance = abs((int)(now % 4300) - 3700);
-    return distance >= 120 ? 100 : distance*100/120;
+    static_assert(LV_COLOR_DEPTH == 16 && LV_COLOR_16_SWAP, "RGB565 swapped panel required");
+    auto *ctx = lv_event_get_draw_ctx(event);
+    const auto *buf = ctx->buf_area;
+    const auto *clip = ctx->clip_area;
+    canvas.surface = {
+        static_cast<uint8_t *>(ctx->buf), buf->x1, buf->y1, lv_area_get_width(buf),
+        clip->x1, clip->y1, clip->x2+1, clip->y2+1,
+    };
+    status_art::chrome(canvas.surface, frame);
+    if (clip->y2 >= status_art::top && clip->y1 < status_art::top + status_art::areaHeight)
+        status_art::draw(canvas, frame);
 }
 
-static void paint_face(lv_event_t *event)
+static void render_status(uint32_t now)
 {
-    lv_draw_ctx_t *ctx = lv_event_get_draw_ctx(event);
-    uint32_t now = lv_tick_get();
-    bool speaking = !strcmp(current_state, "speaking");
-    bool thinking = !strcmp(current_state, "thinking");
-    bool listening = !strcmp(current_state, "listening");
-    bool error = !strcmp(current_state, "error");
-    bool happy = speaking && !strcmp(tone, "happy");
-    bool gentle = speaking && !strcmp(tone, "gentle");
-    bool curious = speaking && (!strcmp(tone, "curious") || !strcmp(tone, "surprised"));
-    lv_color_t ink = lv_color_hex(error ? 0xff967d : gentle ? 0xffcb92 : thinking ? 0xc3beff :
-                                curious ? 0xa8f3ae : speaking && !happy ? 0x94e2ff : 0x7dffdc);
-    int dy = thinking ? -9 : happy ? wave_value(now, 1250, 0, 4) : gentle ? 4 : 0;
-    int x = 160 + gaze, y = 225 + dy;
-    for (int side : {-1, 1}) {
-        int cx = x + side*63;
-        if (error) {
-            stroke(ctx,cx-18,y,cx+18,y,9,ink);
-        } else if (happy) {
-            arc(ctx,cx,y+5,24,-19,12,ink);
-            for (int j=-1;j<=1;j++)
-                stroke(ctx,cx+9*j,y+32,cx+9*j+3,y+26,5,lv_color_hex(0xff9b96));
-        } else {
-            int height = (listening ? 31 : curious ? 24-side*6 : gentle ? 17 : 22)*blink_at(now)/100;
-            if (height < 5) stroke(ctx,cx-14,y,cx+14,y,6,ink);
-            else {
-                int radius = height < 14 ? height : 14;
-                stroke(ctx,cx,y-height+radius,cx,y+height-radius,2*radius,ink);
-                if (height>12) stroke(ctx,cx-4,y-8,cx-4,y-6,7,lv_color_white());
-            }
-            if (gentle) stroke(ctx,cx-side*17,y-40,cx+side*17,y-32,6,ink);
-            if (curious && side==-1) arc(ctx,cx,y-45,17,-7,6,ink);
-            if (listening) {
-                int h=6+wave_value(now,1100,side*90+90,3);
-                stroke(ctx,cx+side*35,y-h,cx+side*35,y+h,5,ink);
-            }
-        }
-    }
-    if (happy) {
-        int r=8+wave_value(now,1500,0,3);
-        stroke(ctx,x+98,y-32-r,x+98,y-32+r,4,lv_color_hex(0xffde89));
-        stroke(ctx,x+98-r,y-32,x+98+r,y-32,4,lv_color_hex(0xffde89));
-    }
-    if (thinking) {
-        for(int i=-1;i<=1;i++) {
-            int dot = y+63+wave_value(now,920,120+i*90,6);
-            stroke(ctx,x+i*21,dot,x+i*21,dot+1,9,ink);
-        }
-    } else if (error) {
-        stroke(ctx,x,y+34,x,y+50,6,ink);
-        stroke(ctx,x,y+64,x,y+65,7,ink);
-    } else {
-        unsigned idx = (now-audio_start_ms)/50;
-        int level = speaking && idx < strlen(envelope) ? envelope[idx]-'0' : 0;
-        int width=happy ? 30 : gentle ? 18 : 23;
-        int lift=gentle ? 2 : happy ? 14 : 7;
-        arc(ctx,x,y+47,width,lift,7,ink);
-        if (level>0) arc(ctx,x,y+47,width,lift+level*(gentle ? 1 : 2),7,ink);
-    }
-}
+    using namespace status_art;
+    if (!root) return;
+    auto state = display_state();
+    auto expression = state == DisplayState::Speaking ? display_tone() : DisplayTone::Neutral;
+    bool changed = state != frame.state || expression != frame.tone;
+    if (!changed && state == DisplayState::Idle && now-last_draw_ms < 100) return;
+    last_draw_ms = now;
+    gaze = smooth_follow(gaze, state == DisplayState::Listening ? target_gaze : 0, 4);
+    // Freeze time and level for all LVGL strips belonging to the same refresh.
+    unsigned index = (now-audio_start_ms)/50;
+    int target = index < strlen(envelope) ? envelope[index]-'0' : 0;
+    float level = frame.level + (target-frame.level)*(target>frame.level ? .72f : .40f);
+    if (state != DisplayState::Speaking) level = 0;
+    frame = {state, expression, now-visual_start_ms, gaze, level};
 
-static void render_face(uint32_t now)
-{
-    if (!face) return;
-    bool idle = !strcmp(current_state,"idle");
-    int blink = blink_at(now);
-    int target = !strcmp(current_state,"listening") ? target_gaze : !strcmp(current_state,"thinking") ? 8 : 0;
-    if (idle && last_blink == blink && gaze == target) return;
-    gaze = smooth_follow(gaze,target,4);
-    last_blink = blink;
-    lv_obj_invalidate(face);
-}
-
-
-static bool create_logo_mark(int logo_x, int logo_y)
-{
-    size_t bytes = LV_IMG_PX_SIZE_ALPHA_BYTE * LOGO_MARK_WIDTH * LOGO_MARK_HEIGHT;
-    logo_pixels = (uint8_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!logo_pixels) {
-        logo_pixels = (uint8_t *)heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const lv_area_t animated = {left, top, left+areaWidth-1, top+areaHeight-1};
+    lv_obj_invalidate_area(root, &animated);
+    if (changed) {
+        const lv_area_t label = {108,367,211,398};
+        lv_obj_invalidate_area(root, &label);
     }
-    if (!logo_pixels) {
-        ESP_LOGE(TAG, "logo allocation failed");
-        return false;
-    }
-
-    fill_logo_pixels();
-    logo_dsc.header.always_zero = 0;
-    logo_dsc.header.w = LOGO_MARK_WIDTH;
-    logo_dsc.header.h = LOGO_MARK_HEIGHT;
-    logo_dsc.header.cf = LV_IMG_CF_TRUE_COLOR_ALPHA;
-    logo_dsc.data_size = bytes;
-    logo_dsc.data = logo_pixels;
-
-    logo_img = lv_img_create(root);
-    lv_obj_clear_flag(logo_img, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    lv_img_set_src(logo_img, &logo_dsc);
-    lv_img_set_pivot(logo_img, LOGO_MARK_WIDTH / 2, LOGO_MARK_HEIGHT / 2);
-    lv_img_set_antialias(logo_img, true);
-    lv_img_set_angle(logo_img, 0);
-    lv_img_set_zoom(logo_img, 48);
-    lv_obj_set_style_img_opa(logo_img, LV_OPA_COVER, 0);
-    lv_obj_set_pos(logo_img, logo_x, logo_y);
-    return true;
 }
 
 static void build_ui(void)
 {
     root = lv_scr_act();
+    lv_obj_remove_style_all(root);
     lv_obj_clear_flag(root, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_opa(root, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(root, color_bg, 0);
-    lv_obj_set_style_bg_grad_dir(root, LV_GRAD_DIR_NONE, 0);
-
-    create_logo_mark((EXAMPLE_LCD_H_RES - LOGO_MARK_WIDTH) / 2, 70 - LOGO_MARK_HEIGHT / 2);
-    face = lv_obj_create(root);
-    lv_obj_remove_style_all(face);
-    lv_obj_set_size(face,272,192);
-    lv_obj_center(face);
-    lv_obj_clear_flag(face, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(face, paint_face, LV_EVENT_DRAW_MAIN, NULL);
+    lv_obj_add_event_cb(root, paint_status, LV_EVENT_DRAW_MAIN, NULL);
 }
 
 static void ensure_ui_ready_locked(void)
@@ -360,11 +261,14 @@ static void set_display_state_locked(const char *state)
     strncpy(current_state, state, sizeof(current_state) - 1);
     current_state[sizeof(current_state) - 1] = '\0';
     state_changed_ms = lv_tick_get();
+    visual_start_ms = state_changed_ms;
+    visual_key = -1;
+    last_draw_ms = 0;
 }
 
 static void apply_state_ui(void)
 {
-    render_face(lv_tick_get());
+    render_status(lv_tick_get());
 }
 
 static void animate_cb(lv_timer_t *timer)
@@ -379,7 +283,7 @@ static void animate_cb(lv_timer_t *timer)
         apply_state_ui();
     }
 
-    render_face(now);
+    render_status(now);
 }
 
 static void force_display_refresh_locked(void)
@@ -432,15 +336,22 @@ static void handle_line(const char *line)
         const char *levels = field(obj, "levels", "");
         bool changed = strcmp(state,current_state) || strcmp(tone,next_tone);
         if (strcmp(state,current_state)) set_display_state_locked(state);
-        if (changed || strcmp(levels,envelope)) {
+        const char *next_id = field(obj, "playback_id", "");
+        if (changed || strcmp(levels,envelope) || (*next_id && strcmp(next_id,playback_id))) {
             strlcpy(tone, next_tone, sizeof(tone));
             strlcpy(envelope, levels, sizeof(envelope));
             envelope[strspn(envelope,"0123456789")] = 0;
+            strlcpy(playback_id, next_id, sizeof(playback_id));
             audio_start_ms = heartbeat_ms;
-            last_blink = -1;
         }
         const char *side = field(obj, "gaze", "");
         target_gaze = !strcmp(side,"left") ? -11 : !strcmp(side,"right") ? 11 : 0;
+        int next_key = (int)display_state()*16 +
+            (display_state() == DisplayState::Speaking ? (int)display_tone() : 0);
+        if (next_key != visual_key) {
+            visual_key = next_key;
+            visual_start_ms = heartbeat_ms;
+        }
         if (changed) {
             apply_state_ui();
             ESP_LOGI(TAG, "state=%s expression=%s levels=%u", current_state, tone, (unsigned)strlen(envelope));
@@ -454,9 +365,6 @@ static void uart_task(void *arg)
 {
     // A JSON event may span several 64-byte USB packets. Discard overlong
     // events until the next newline without interpreting their suffix.
-    usb_serial_jtag_driver_config_t cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
-    cfg.rx_buffer_size = DISPLAY_LINE_SIZE * 2;
-    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&cfg));
     char line[DISPLAY_LINE_SIZE];
     uint8_t bytes[128];
     size_t used = 0;
@@ -479,6 +387,11 @@ static void uart_task(void *arg)
 extern "C" void app_main(void)
 {
     bsp_display_backlight_force_off();
+    // A serial open can reset the S3. Queue the first event while the LCD
+    // and power rails settle, then process it after LVGL becomes available.
+    usb_serial_jtag_driver_config_t cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+    cfg.rx_buffer_size = DISPLAY_LINE_SIZE * 2;
+    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&cfg));
 
     i2c_master_bus_handle_t i2c_bus_handle = bsp_i2c_init();
 

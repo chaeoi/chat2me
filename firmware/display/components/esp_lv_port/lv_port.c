@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <string.h>
 #include "esp_system.h"
 #include "esp_log.h"
 #include "esp_err.h"
@@ -499,11 +500,8 @@ static void lvgl_port_flush_callback(lv_disp_drv_t *drv, const lv_area_t *area, 
                 y_draw_end = drv->ver_res - y_start_tmp - 1;
                 break;
             case LV_DISP_ROT_NONE:
-                for (int y = 0; y < trans_height; y++) {
-                    for (int x = 0; x < width; x++) {
-                        *(to + y * (width) + x) = *(from + (y_start_tmp - y_start) * width + y * (width) + x);
-                    }
-                }
+                memcpy(to, from + (y_start_tmp - y_start) * width,
+                       trans_height * width * sizeof(*to));
                 x_draw_start = x_start;
                 x_draw_end = x_end;
                 y_draw_start = y_start_tmp;
