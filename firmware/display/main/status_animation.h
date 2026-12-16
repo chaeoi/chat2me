@@ -1,331 +1,311 @@
 #pragma once
-#include "status_canvas.h"
-#include "status_labels.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
 
 enum class DisplayState { Idle, Listening, Thinking, Speaking, Error };
 enum class DisplayTone { Neutral, Happy, Gentle, Curious, Surprised, Confused, Celebrate };
 
-struct StatusFrame {
-    DisplayState state;
-    DisplayTone tone;
-    uint32_t elapsed;
-    int gaze;
-    float level; // 0..9, smoothed on the display clock
+namespace ring {
+constexpr int width = 320, height = 480, top = (height-width)/2, half = width/2;
+constexpr float tau = 6.28318530718f;
+constexpr int angles = 384, strands = 15, samples = 128, inner = half-samples;
+constexpr int paletteSize = 128, sectors = angles/4;
+constexpr float scale = 1.84f;
+constexpr int band = 16, cueWidth = 76, cueHeight = 208;
+static_assert(width % band == 0 && height % band == 0 && angles % 8 == 0,
+              "panel strips and both profile ranges must be complete");
+
+// Keep the black corners from the boot clear. Each strip covers the widest
+// chord it can contain, rounded out to pairs of pixels for DMA.
+inline int margin(int y) {
+    int dy=std::max(0,std::abs(y+band/2-half)-band/2);
+    int extent=int(std::ceil(std::sqrt(float(half*half-dy*dy))));
+    return (half-extent)&~1;
+}
+
+inline float clip(float x) { return std::max(0.f,std::min(1.f,x)); }
+inline float smooth(float x) { x=clip(x); return x*x*(3-2*x); }
+inline float blend(float a,float b,float w) { return a+(b-a)*w; }
+inline float bump(float t,float mid,float span) { return smooth(1-std::fabs(t-mid)/span); }
+
+struct RGB {
+    float r,g,b;
+    RGB operator*(float f) const { return {r*f,g*f,b*f}; }
+    RGB operator+(RGB q) const { return {r+q.r,g+q.g,b+q.b}; }
+};
+inline RGB mix(RGB a,RGB b,float w) { return a*(1-w)+b*w; }
+inline uint16_t panelColor(int r,int g,int b) {
+    return __builtin_bswap16(uint16_t((r<<11)|(g<<5)|b));
+}
+
+// State changes never restart the angular phase. Audio segments have their
+// own clock so repeated heartbeats and sentence breaks cannot replay the cue.
+struct Motion {
+    float awake=0, listen=0, think=0, emphasis=0, joy=0, care=0, direction=0;
+    float happy=0, surprised=0, confused=0, error=0;
+    float phase=0, time=0, age=0, smoothAudio=0, beat=0;
+    float voice[8]={};
+    DisplayState previous = DisplayState::Idle;
+    DisplayTone tone = DisplayTone::Neutral;
+
+    void tick(DisplayState state, DisplayTone next, int side, int level, uint32_t ms) {
+        const bool speak=state==DisplayState::Speaking;
+        if(!speak) next=DisplayTone::Neutral;
+        float dt=std::min<uint32_t>(ms,160)*.001f;
+        age=(state==previous && tone==next) ? std::min(age+dt,10.f) : 0;
+        previous=state;
+        tone=next;
+        time+=dt;
+        if(time>=100) time-=100;
+        awake=blend(awake,state!=DisplayState::Idle,state==DisplayState::Idle?.24f:.36f);
+        listen=blend(listen,state==DisplayState::Listening,.24f);
+        think=blend(think,state==DisplayState::Thinking,.28f);
+        direction=blend(direction,state==DisplayState::Listening?float(side):0,.14f);
+        emphasis=blend(emphasis,tone==DisplayTone::Curious,.29f);
+        joy=blend(joy,tone==DisplayTone::Celebrate,speak?.36f:.14f);
+        care=blend(care,tone==DisplayTone::Gentle,speak?.25f:.09f);
+        happy=blend(happy,tone==DisplayTone::Happy,.24f);
+        surprised=blend(surprised,tone==DisplayTone::Surprised,.28f);
+        confused=blend(confused,tone==DisplayTone::Confused,.21f);
+        error=blend(error,state==DisplayState::Error,.35f);
+        for(int j=7;j;j--) voice[j]=voice[j-1];
+        float target=speak?level/9.f:0;
+        voice[0]=blend(voice[0],target,target>voice[0]?.70f:.32f);
+        smoothAudio=blend(smoothAudio,voice[0],.33f);
+        phase+=dt*(.40f+awake*.52f+think*1.12f+voice[0]*.86f-care*.27f);
+        // All rates used below repeat after 1000 cycles.
+        if(phase>=1000) phase-=1000;
+        beat=tone==DisplayTone::Curious ? smooth(age/.14f)*(1-smooth((age-.66f)/.32f)) : 0;
+    }
 };
 
-namespace status_art {
-constexpr Color ice = 0xcaffff, mint = 0x49ffce, gold = 0xffdb51;
-constexpr Color sky = 0x66cbff, pink = 0xff77ac, lilac = 0xbb91ff;
-
-inline float wave(uint32_t t, int period, float phase=0)
-{
-    return std::sin((float(t%period)/period+phase)*6.2831853f);
-}
-
-inline float pulse(float t)
-{
-    float p = std::max(0.f, 1.f-std::abs(t));
-    return p*p*(3-2*p);
-}
-
-inline Color accent(const StatusFrame &f)
-{
-    switch (f.state) {
-    case DisplayState::Idle: return 0x9caaff;
-    case DisplayState::Listening: return mint;
-    case DisplayState::Thinking: return lilac;
-    case DisplayState::Error: return 0xff786b;
-    default:
-        switch (f.tone) {
-        case DisplayTone::Curious:
-        case DisplayTone::Happy: return gold;
-        case DisplayTone::Confused: return lilac;
-        case DisplayTone::Surprised: return 0xff905b;
-        case DisplayTone::Gentle: return pink;
-        case DisplayTone::Celebrate: return 0xff92d0;
-        default: return sky;
+// One quadrant covers the complete panel by reflection. Allocate in PSRAM.
+// Radius and angle are 8.8 fixed point. Each sample covers four pixels.
+struct Coordinates {
+    uint16_t radius, angle;
+};
+struct Geometry {
+    Coordinates map[half][half];
+    uint8_t cue[cueHeight][cueWidth];
+    void init() {
+        for(int y=0;y<half;y++) for(int x=0;x<half;x++){
+            float a=x+.5f,b=y+.5f;
+            float r=std::sqrt(a*a+b*b)-inner;
+            map[y][x]={uint16_t(r>=0 && r<samples-1 ? int(r*256) : 0),
+                       uint16_t(std::atan2(b,a)*((angles*256)/tau)+.5f)};
+        }
+        // The highlight only changes scale and opacity. Rasterize the
+        // rounded stem, dot and glow once at the largest displayed size.
+        constexpr float zoom=1.06f*scale;
+        for(int y=0;y<cueHeight;y++){
+            float yy=(y+.5f-cueHeight/2)/zoom;
+            float dy=yy-std::max(-33.f,std::min(7.f,yy));
+            float dotY=yy-32,stem=7-yy*.085f;
+            for(int x=0;x<cueWidth;x++){
+                float xx=(x+.5f-cueWidth/2)/zoom+yy*.075f;
+                float gap=zoom*std::min(std::sqrt(xx*xx+dy*dy)-stem,
+                                        std::sqrt(xx*xx+dotY*dotY)-8);
+                cue[y][x]=uint8_t(208*(1-smooth((gap+1.1f)/2.2f)+.18f/(1+.008f*gap*gap))+.5f);
+            }
         }
     }
-}
+};
 
-inline void chrome(const Surface &s, const StatusFrame &f)
-{
-    s.mask(130, 53, 60, 32, logoMask, 0xb7c4dd);
-    s.mask(108, 367, 104, 32, labelMask+int(f.state)*104*16,
-           mix(accent(f),0xffffff,110));
-}
+// Build one radial brightness profile per angle, then bilinearly sample
+// those profiles from two alternating DMA buffers. No framebuffer needed.
+class Renderer {
+    static constexpr int kernelRadius=12, kernelWidth=kernelRadius*2+1;
+    uint8_t light[angles+1][samples];
+    uint16_t colors[sectors][paletteSize];
+    float sinus[1025];
+    uint8_t kernel[16][kernelWidth];
+    uint16_t halo[320];
+    uint16_t fade[samples];
+    uint16_t tint[paletteSize],white[paletteSize];
+    uint8_t response[1024];
+    int opacity=0, stride=0;
 
-inline void glint(Canvas &p, float x, float y, float r, Color c)
-{
-    float w=r*.83f, b=r*.18f;
-    p.start(x,y-r).curve(x+b,y-b,x+b,y-b,x+w,y,5)
-     .curve(x+b,y+b,x+b,y+b,x,y+r,5).curve(x-b,y+b,x-b,y+b,x-w,y,5)
-     .curve(x-b,y-b,x-b,y-b,x,y-r,5).fill(c);
-}
-
-inline void night(Canvas &p, uint32_t t)
-{
-    float rise=wave(t,4000);
-    // Moon and two independently moving layers of cloud.
-    p.start(-6,-64).curve(-39,-42,-23,14,30,11,16)
-     .curve(46,11,49,6,45,17).curve(23,67,-62,56,-66,-6,20)
-     .curve(-68,-41,-42,-68,-10,-70,14).curve(-4,-71,-2,-67,-6,-64,4)
-     .fill(0xfff7a4,0xffa636);
-    p.line(-47,-31,-40,-40,4,0xfffce4);
-    p.dot(-31,-47,3,0xfffce4);
-    glint(p,16,-26,15+rise*4,0xffef99);
-    glint(p,-94,-21,10-rise*3,sky);
-    glint(p,92,4,10+rise*3,0xf5c1ff);
-    p.dot(-85,20,3,lilac);
-    p.dot(35,-5,2.5f,ice);
-    float x=8*wave(t,8000);
-    p.start(x-34,55).curve(x-68,54,x-58,12,x-33,16)
-     .curve(x-25,-16,x+18,-8,x+22,18).curve(x+46,14,x+52,54,x+23,55)
-     .fill(0x9aa9ff,0x5352cb);
-    p.start(0,68).curve(-31,68,-31,30,0,30)
-     .curve(7,-3,58,1,57,35).curve(80,31,86,67,61,68)
-     .fill(0xe4f6ff,0x88aaff);
-    for (int i=0; i<2; ++i) {
-        float z=9+i*4, xx=49+i*29, yy=-36-i*22+5*wave(t,4000,i*.25f);
-        Color c=i ? 0x9eaaff : 0xe7eeff;
-        p.line(xx-z*.77f,yy-z,xx+z*.8f,yy-z,2.7f,c);
-        p.line(xx+z*.8f,yy-z,xx-z*.77f,yy+z,2.7f,c);
-        p.line(xx-z*.77f,yy+z,xx+z*.8f,yy+z,2.7f,c);
+    float sine(float v) const {
+        float s=v*1024.f;
+        int n=int(s);
+        if(s<n) --n;
+        return blend(sinus[n&1023],sinus[(n&1023)+1],s-n);
     }
-}
 
-inline void listen(Canvas &p, uint32_t t, int gaze)
-{
-    for (int side : {-1,1}) {
-        for (int i=0; i<3; ++i) {
-            float phase=float((t+i*400)%1200)/1200;
-            float radius=54+phase*52, h=10+phase*28;
-            float x=side*radius, u=side*h*.46f;
-            int strength=int((side*gaze<0 ? 105 : 254)*pulse(2*phase-1));
-            Color c=mix(background,mint,strength);
-            p.start(x,-14-h).curve(x+u,-14-h*.5f,x+u,-14+h*.5f,x,-14+h)
-             .curve(x-side*3,-8+h,x-side*11,-13+h,x-side*8,-18+h,5)
-             .curve(x+u-side*10,-14+h*.45f,x+u-side*10,-14-h*.45f,x-side*8,-10-h)
-             .curve(x-side*11,-15-h,x-side*3,-20-h,x,-14-h,5).fill(c);
+    void palette(int idx,RGB c) {
+        int r=int(clip(c.r)*31*256),g=int(clip(c.g)*63*256),b=int(clip(c.b)*31*256);
+        for(int i=0;i<paletteSize;i++){
+            int t=tint[i],w=white[i];
+            colors[idx][i]=panelColor((r*t+31*w+32768)>>16,
+                                      (g*t+63*w+32768)>>16,
+                                      (b*t+31*w+32768)>>16);
         }
     }
-    p.line(0,39,0,66,7,0x1bc8ca);
-    p.line(-23,67,23,67,6,0x45fadd,0x16b8c5);
-    p.start(-51,-6).curve(-51,-15,-38,-15,-38,-6,6)
-     .curve(-38,49,38,49,38,-6,20).curve(38,-15,51,-15,51,-6,6)
-     .curve(51,66,-51,66,-51,-6,22).fill(ice,0x15dfc3);
-    p.line(0,-42,0,-8,28,0x9effe1,0x0dc1c0);
-    p.line(-15,-48,-10,-54,3.8f,0xeefffa);
-    for (int i=-1; i<=1; ++i) p.line(i*11,-19,i*11,-7,2.7f,0x096476);
-}
 
-inline void think(Canvas &p, uint32_t t)
-{
-    p.start(-10,43).curve(-20,54,-38,65,-60,66)
-     .curve(-65,66,-66,62,-62,57,5).curve(-54,46,-53,36,-53,31,5)
-     .curve(-105,4,-86,-64,0,-64,22).curve(111,-64,110,50,-10,43,26)
-     .fill(0xe1d8ff,0x9365ff);
-    p.line(-54,-33,-42,-40,3.5f,0xf6f1ff);
-    for (int i=-1; i<=1; ++i) {
-        float v=pulse((float((t+1100-i*180)%1440)-320)/310);
-        p.dot(i*35,-6-14*v,10+2*v,mix(0x432282,0x331774,int(256*v)));
+    void profile(int index,const Motion &m) {
+        float t=m.phase,u=float(index)/angles;
+        float delay=(.5f+.5f*sine(3*u-t*.17f))*6.99f;
+        int ix=int(delay);
+        float energy=blend(m.voice[ix],m.voice[ix+1],delay-ix);
+        float x=sine(u+.25f);
+        float face=clip(.5f+.5f*x*m.direction);
+        float focus=face*face*m.listen;
+        float travelling=.5f+.5f*sine(2*u-.53f*t);
+        float crest=travelling*travelling;
+        if(index%4==0){
+            float rose=.5f+.5f*sine(u-.088f*t+.011f*sine(5*u+.38f*t));
+            float blue=.5f+.5f*sine(u+.25f-.09f*t);
+            RGB color=mix({.17f,.44f,1},{.93f,.1f,.77f},rose);
+            color=mix(color,{.23f,.86f,1},(1-rose)*blue*.93f);
+            color=mix(color,{1,.22f,.31f},rose*rose*(1-blue)*.82f);
+            color=mix(color,mix({.12f,.29f,1},{.12f,1,.84f},.23f+.65f*face+.1f*sine(2*u-t*.2f)),m.listen);
+            color=mix(color,mix({.29f,.08f,.96f},{.84f,.47f,1},crest),m.think*.92f);
+            color=mix(color,mix({.99f,.27f,.10f},{1,.89f,.24f},.50f+.48f*sine(u-.38f*t)),m.emphasis*.85f);
+            color=mix(color,mix({1,.15f,.56f},{1,.83f,.19f},.56f+.43f*sine(3*u-.53f*t)),m.joy);
+            color=mix(color,mix({.94f,.16f,.48f},{1,.65f,.43f},.54f+.44f*sine(u+.14f*t)),m.care);
+            color=mix(color,mix({1,.38f,.06f},{1,.88f,.30f},travelling),m.happy);
+            color=mix(color,mix({1,.16f,.035f},{1,.88f,.42f},crest),m.surprised);
+            color=mix(color,mix({.42f,.16f,1},{1,.22f,.84f},face),m.confused);
+            color=mix(color,{1,.045f,.06f},m.error);
+            palette(index/4,color);
+        }
+        float r=68+2*m.awake-8*m.think+m.listen+2.7f*sine(.31f*t)
+                +4*m.smoothAudio-2*m.care+2*m.beat;
+        float q=1-.39f*m.listen-.48f*m.think-.48f*m.care;
+        float fold=q*(3.25f*sine(3*u+.19f*t)+3.6f*sine(4*u-.23f*t)
+                      +1.85f*sine(7*u+.37f*t)+1.5f*sine(9*u-.45f*t));
+        float waves=energy*(6*sine(5*u+.26f*t)+4*sine(8*u-.38f*t)+2.5f*sine(13*u+.58f*t));
+        float flower=m.joy*(9*sine(5*u+.065f*t)+2*sine(10*u+.13f*t));
+        float calm=m.care*(7*sine(3*u+.50f)+3*sine(2*u+.25f)+3*sine(.71f*m.time));
+        float shape=fold+waves*(1-.5f*m.care-.4f*m.joy)+flower+calm+m.think*(
+                    4*sine(2*u-.53f*t)+2*sine(3*u+.36f*t))+m.direction*x*6;
+        shape+=m.happy*4*sine(6*u-.56f*t)+m.confused*7*x*sine(.74f*t);
+        shape+=m.surprised*(7*sine(8*u+.3f*t)+9*bump(m.age,.26f,.26f));
+        float center=blend(r+shape,65+2*sine(.85f*t),m.error);
+        float spread=9+3.1f*sine(3*u-.35f*t)+3*focus+energy*3-2*m.think;
+        float brightness=(.78f+.27f*m.awake+.32f*m.voice[0]+.16f*sine(u*5-t*.45f)+.12f*sine(3*u+.22f*t))*
+                         (1+m.listen*(focus*.85f-.28f)+m.think*(crest*1.19f-.63f));
+        brightness=blend(brightness,.80f+.47f*sine(.8f*t),m.error);
+
+        // Add short radial kernels at subpixel strand positions. The padding
+        // admits a complete kernel even when its center is on the outer edge.
+        uint16_t row[samples+2*kernelRadius]={};
+        float bend=.34f+.57f*sine(2*u+.22f*t)+.34f*sine(5*u-.17f*t);
+        for(int j=0;j<strands;j++){
+            float w=float(j)/(strands-1),k=2*w-1;
+            float z=sine(2*u-.21f*t+.36f*w);
+            float thread=k*bend+.49f*sine(4*u-.13f*t+.72f*w)+.22f*sine(7*u+.33f*t-.61f*w)
+                        +.11f*sine(12*u-.27f*t+.85f*w);
+            float d=center+spread*thread+(.6f+energy*1.2f)*sine(16*u+.43f*t+w);
+            if(d>69){
+                float ex=d-69;
+                d=69+17*ex/std::sqrt(289+ex*ex);
+            }
+            int position=int((d*scale-inner)*16+.5f);
+            if(position<0 || position>=samples*16) continue;
+            float edge=j==0||j==strands-1?1.f:0;
+            int weight=int(96*(.28f+.24f*z*z+.48f*edge)*(.88f+.12f*sine(9*u+.34f*t+1.4f*w)));
+            const uint8_t *weights=kernel[position&15];
+            uint16_t *dst=row+(position>>4);
+            for(int n=0;n<kernelWidth;n++) dst[n]+=weight*weights[n];
+        }
+        int gain=int(brightness*256);
+        int middle=int(center*scale+.5f)-inner;
+        for(int i=0;i<samples;i++){
+            int dist=std::min(319,std::abs(middle-i));
+            int sum=row[i+kernelRadius]+halo[dist];
+            int value=(((sum*gain)>>8)*fade[i]+8192)>>14;
+            light[index][i]=response[std::min(1023,value)];
+        }
     }
-    glint(p,93,-48,11+wave(t,1440)*4,ice);
-    glint(p,-97,20,9-wave(t,1440)*4,lilac);
-}
 
-inline void talk(Canvas &p, uint32_t t, float level)
-{
-    for (int i=-6; i<=6; ++i) {
-        float taper=1-std::abs(i)*.138f;
-        float carrier=.67f+.23f*wave(t,800,-i*.13f)+.10f*wave(t,480,i*.18f);
-        float h=1+taper*(6+level*7.5f)*carrier;
-        int k=(i+6)*256/12;
-        p.line(i*19,-h,i*19,h,6.7f,mix(0x6affc5,0xc0adff,k),mix(0x09d6ca,0x8054ff,k));
+    inline uint16_t pixel(int a, unsigned radius) const {
+        int index=a>>8,frac=a&255,dr=radius&255;
+        const uint8_t *row=&light[index][radius>>8];
+        int low=row[0]*(256-dr)+row[1]*dr;
+        const uint8_t *next=&light[index+1][radius>>8];
+        int high=next[0]*(256-dr)+next[1]*dr;
+        int intensity=(low*(256-frac)+high*frac+32768)>>16;
+        return colors[index>>2][intensity];
     }
-}
 
-inline void rays(Canvas &p, float d, Color color)
-{
-    for (int side : {-1,1}) {
-        float x=side*(60+9*d);
-        p.line(x,-29,x+side*(20+9*d),-48-6*d,5.5f,color);
-        p.line(x+10*side,-3,x+side*(36+7*d),-6,5.5f,color);
-        p.line(x+4*side,22,x+side*(19+8*d),33+5*d,4.7f,color);
+    void punctuation(const Geometry &g,uint16_t *center,int y) const {
+        if(!opacity) return;
+        unsigned row=(cueHeight*128+y*stride+stride/2)>>8;
+        if(row>=cueHeight) return;
+        float f=clip(.55f+y/129.f);
+        int green=int(63*(.93f-.44f*f)+.5f), blue=int(31*(.59f-.52f*f)+.5f);
+        for(int x=-cueWidth/2;x<cueWidth/2;x++){
+            unsigned col=(cueWidth*128+x*stride+stride/2)>>8;
+            if(col>=cueWidth) continue;
+            int glow=g.cue[row][col]*opacity;
+            if(glow<512) continue;
+            uint16_t c=__builtin_bswap16(center[x]);
+            center[x]=panelColor(std::min(31,(c>>11)+((glow*31+32768)>>16)),
+                     std::min(63,((c>>5)&63)+((glow*green+32768)>>16)),
+                     std::min(31,(c&31)+((glow*blue+32768)>>16)));
+        }
     }
-}
 
-inline void attention(Canvas &p, uint32_t t, float level)
-{
-    float pop=pulse((float(t%1600)-250)/240);
-    rays(p,pop+level*.045f,0xffb330);
-    p.start(-29,-51).curve(-33,-84,33,-84,29,-51,18).to(18,9)
-     .curve(14,32,-14,32,-18,9,14).fill(0xfff989,0xffac13);
-    p.line(-15,-51,-12,-30,4.5f,0xfffce8);
-    float y=53+pop*4;
-    p.oval(0,y,21,20,0xffed56,0xff9827);
-    p.dot(-7,y-7,4.6f,0xfffac3);
-}
-
-inline void question(Canvas &p, uint32_t t)
-{
-    p.start(-52,-36).curve(-45,-91,54,-89,54,-35,26)
-     .curve(54,4,17,-2,14,18,14).curve(10,36,-20,32,-19,12)
-     .curve(-18,-16,18,-15,18,-36,12).curve(18,-56,-14,-56,-18,-31,12)
-     .curve(-21,-12,-56,-16,-52,-36).fill(0xefd1ff,0x985aff);
-    p.line(-34,-43,-25,-53,4,0xffefff);
-    p.oval(-3,55,19,18,0xd1a1ff,0x9664ff);
-    p.dot(-10,49,4,0xf9ddff);
-    float drift=wave(t,1800);
-    p.line(-78,4,-92,2+4*drift,4.5f,lilac);
-    p.line(-73,22,-86,32+4*drift,4.5f,sky);
-    glint(p,80,-44+drift*6,12+drift*4,0xffd973);
-    p.dot(66,-16,4,0x9acfff);
-}
-
-inline void bolt(Canvas &p, uint32_t t)
-{
-    float burst=pulse((float(t%1200)-230)/220);
-    rays(p,burst,0xff7556);
-    p.start(3,-68).curve(11,-78,19,-77,28,-77,4).to(46,-77)
-     .curve(54,-77,55,-71,50,-64,4).to(15,-14).to(45,-14)
-     .curve(57,-14,56,-7,49,0,4).to(-25,74)
-     .curve(-32,81,-39,77,-36,68,5).to(-15,14).to(-46,14)
-     .curve(-56,14,-57,8,-51,0,5).fill(0xfffa86,0xff5d25);
-    p.line(12,-59,-13,-29,4.6f,0xffffda);
-}
-
-inline void star(Canvas &p, uint32_t t)
-{
-    p.start(-15,-60).curve(-7,-80,7,-80,15,-60).to(30,-32).to(61,-27)
-     .curve(81,-24,83,-11,69,2).to(46,24).to(51,53)
-     .curve(55,74,43,78,26,69).to(0,55).to(-26,69)
-     .curve(-43,78,-55,74,-51,53).to(-46,24).to(-69,2)
-     .curve(-83,-11,-81,-24,-61,-27).to(-30,-32).fill(0xfff795,0xffa31a);
-    p.line(-12,-38,-4,-54,4,0xffffdc);
-    float wink=pulse((float(t%2400)-1320)/115);
-    for (int side : {-1,1}) {
-        int x=side*21;
-        p.oval(x,2,5.7f,9-6*wink,0x56223f,0x56223f);
-        p.oval(x*1.5f,14,7,4,0xff8664,0xff8151);
+public:
+    void init() {
+        for(int i=0;i<=1024;i++) sinus[i]=std::sin(tau*i/1024.f);
+        for(int f=0;f<16;f++) for(int i=0;i<kernelWidth;i++){
+            float q=(i-kernelRadius-f/16.f)/scale;
+            kernel[f][i]=uint8_t(36*(.68f/(1+1.75f*q*q)+.18f/(1+.18f*q*q))+.5f);
+        }
+        for(int i=0;i<320;i++) halo[i]=uint16_t(637.f/(1+.0068f*i*i/(scale*scale))+.5f);
+        for(int i=0;i<samples;i++){
+            float d=(i+inner)/scale;
+            fade[i]=uint16_t(256*smooth((85.8f-d)/6)*smooth((d-20)/16));
+        }
+        for(int i=0;i<1024;i++){
+            float a=i*(64*.76f/(36*96));
+            float l=a*(2.3f+a);
+            response[i]=uint8_t(.5f+127*l/(1+l));
+        }
+        for(int i=0;i<paletteSize;i++){
+            float l=i/127.f;
+            float a=std::sqrt(1.15f*1.15f+l/std::max(.0001f,1-l))-1.15f;
+            float w=.62f*a*a/(2.8f+a*a);
+            tint[i]=uint16_t(256*(1-w)*l+.5f);
+            white[i]=uint16_t(65535*w*l+.5f);
+        }
     }
-    p.start(-10,13).curve(-7,10,-4,15,0,15,5).curve(4,15,7,10,10,13,5)
-     .curve(9,28,-9,28,-10,13).fill(0x672435);
-    glint(p,-92,-42,13+wave(t,1200)*4,0xffad59);
-    glint(p,95,20,16-wave(t,1200)*5,ice);
-    glint(p,69,-56,8+wave(t,1200)*3,0xffd755);
-}
 
-inline void heart(Canvas &p, Color a, Color b)
-{
-    p.start(0,-41).curve(-34,-91,-99,-39,-69,8,22)
-     .curve(-52,35,-14,63,0,67,12).curve(14,63,52,35,69,8,12)
-     .curve(99,-39,34,-91,0,-41,22).fill(a,b);
-}
+    // The two halves write disjoint rows of light and colors. Both must
+    // complete before closing the seam or sampling the first pixel.
+    void profiles(const Motion &m, int begin, int end) {
+        for(int i=begin;i<end;i++) profile(i,m);
+    }
 
-inline void comfort(Canvas &p, uint32_t t, float y, float scale)
-{
-    float beat=float(t%1800);
-    float growth=.086f*pulse((beat-200)/190)+.052f*pulse((beat-490)/145);
-    p.origin(160,y,scale*(.95f+growth));
-    heart(p,0xffb3cd,0xff306f);
-    p.start(-60,-22).curve(-59,-39,-36,-52,-30,-41)
-     .curve(-27,-34,-48,-34,-51,-20).curve(-54,-13,-61,-15,-60,-22,5).fill(0xffedf5);
-    p.dot(-56,-6,4,0xffeff4);
-    for (int side : {-1,1}) {
-        float cycle=float((t+(side+1)*600)%2400)/2400;
-        float size=.22f*pulse(2*cycle-1);
-        p.origin(160+side*(97+6*wave(t,2400)),y+51-110*cycle,scale*size,side*.18f);
-        heart(p,0xffc7ea,0xff6fa3);
+    void finish(const Motion &m) {
+        opacity=m.beat>.01f ? int(m.beat*65536/208+.5f) : 0;
+        float zoom=.99f*m.beat+.07f*bump(m.age,.19f,.095f);
+        stride=opacity ? int(256*1.06f/zoom+.5f) : 0;
+        std::memcpy(light[angles],light[0],samples);
     }
-}
 
-inline void celebrate(Canvas &p, uint32_t t)
-{
-    float recoil=pulse((float(t%1600)-280)/240);
-    // Tapered party horn with alternating bands and a dark inner rim.
-    p.start(-85,65).to(-47,-24).to(12,35).to(-77,73)
-     .curve(-86,76,-88,74,-85,65,5).fill(0xffed72,0xff9339);
-    p.start(-73,37).to(-65,18).to(-30,53).to(-49,61).fill(0xf95a9c);
-    p.start(-57,0).to(-49,-19).to(8,38).to(-11,46).fill(0xff5c99);
-    p.start(-50,-22).curve(-37,-39,30,23,13,38,18)
-     .curve(0,51,-66,-11,-50,-22,18).fill(0xffbbd0,0xff6582);
-    p.start(-42,-17).curve(-32,-26,17,20,8,30,18)
-     .curve(-3,38,-52,-9,-42,-17,18).fill(0x692456,0xb63b69);
-    p.start(-17,5).curve(-8,-28,25,-10,31,-38).curve(37,-60,53,-59,68,-53)
-     .to(65,-43).curve(49,-49,44,-45,40,-32).curve(30,-1,2,-19,-17,5).fill(0x89ffe6,0x17dfca);
-    p.start(-20,0).curve(3,-36,-30,-39,-5,-69).to(4,-63)
-     .curve(-19,-38,16,-28,-20,0).fill(0xffe86d,0xff9267);
-    p.start(1,11).curve(41,-6,41,40,70,23).to(76,31)
-     .curve(37,54,34,8,1,11).fill(0xff82cd,0xd462ff);
-    static const float pos[][2]={{-86,-37},{-43,-59},{17,-75},{65,-19},{94,7},
-                                 {83,50},{33,60},{49,9},{99,-51},{-101,11}};
-    static const Color colors[]={mint, pink, gold, sky, lilac};
-    for (int i=0; i<10; ++i) {
-        float phase=float((t+i*310)%1600)/1600;
-        float dist=.82f+.23f*phase;
-        float x=-11+(pos[i][0]+11)*dist, y=pos[i][1]*dist-8*recoil+6*phase*phase;
-        float r=(.25f+.75f*std::sin(phase*3.14159f))*(i%3==0 ? 12 : 5);
-        Color c=mix(background,colors[i%5],int(120+136*pulse(2*phase-1)));
-        if (i%3==0) glint(p,x,y,r,c);
-        else p.line(x,y,x+wave(t,800,i*.3f)*8,y+wave(t,800,i*.3f+.25f)*8,r*.8f,c);
+    void rows(const Geometry &geometry,uint16_t *out,int start,int count,int inset=0) const {
+        int extent=half-inset;
+        for(int y=start;y<start+count;y++,out+=2*extent){
+            const auto *map=geometry.map[y<half?half-y-1:y-half];
+            int sign=y<half?-1:1;
+            int origin=y<half?angles*256:0;
+            for(int i=0;i<extent;i++){
+                unsigned r=map[i].radius;
+                if(!r){
+                    out[extent+i]=out[extent-1-i]=0;
+                    continue;
+                }
+                int a=sign*map[i].angle;
+                out[extent+i]=pixel(origin+a,r);
+                out[extent-1-i]=pixel(angles*128-a,r);
+            }
+            punctuation(geometry,out+extent,y-half);
+        }
     }
-}
-
-inline void error(Canvas &p, uint32_t t)
-{
-    p.start(-28,-73).to(28,-73).to(73,-28).to(73,28).to(28,73).to(-28,73)
-     .to(-73,28).to(-73,-28).fill(0xff8e6e,0xef3052);
-    p.line(-25,-25,25,25,11,0xfff4ea);
-    p.line(25,-25,-25,25,11,0xfff4ea);
-    for (int side : {-1,1}) {
-        float x=side*(96+4*wave(t,1600));
-        p.line(x,-9,x,9,4,0xff745e);
-    }
-}
-
-inline void draw(Canvas &p, const StatusFrame &f)
-{
-    uint32_t t=f.elapsed;
-    float enter=std::max(0.f,1.f-t/220.f);
-    float scale=1-.32f*enter*enter+.045f*pulse((float(t)-225)/115);
-    float y=232+enter*enter*12;
-    float audio=f.level*.005f;
-    p.origin(160,y,scale);
-    switch (f.state) {
-    case DisplayState::Idle:
-        p.origin(160,y+5*wave(t,4000),scale);
-        return night(p,t);
-    case DisplayState::Listening:
-        p.origin(160+f.gaze,y+2*wave(t,2400),scale);
-        return listen(p,t,f.gaze);
-    case DisplayState::Thinking:
-        p.origin(160,y+4*wave(t,2880),scale);
-        return think(p,t);
-    case DisplayState::Error:
-        p.origin(160+7*wave(t,140)*std::max(0.f,1-t/540.f),y,scale);
-        return error(p,t);
-    case DisplayState::Speaking: break;
-    }
-    switch (f.tone) {
-    case DisplayTone::Curious:
-        p.origin(160,y,scale+audio,.11f*wave(t,1600));
-        return attention(p,t,f.level);
-    case DisplayTone::Confused:
-        p.origin(160,y+3*wave(t,1800),scale+audio,.23f*wave(t,1800));
-        return question(p,t);
-    case DisplayTone::Surprised:
-        p.origin(160,y-4*wave(t,1200),scale+audio);
-        return bolt(p,t);
-    case DisplayTone::Happy:
-        p.origin(160,y+6*wave(t,1200),scale+audio,.12f*wave(t,2400));
-        return star(p,t);
-    case DisplayTone::Gentle:
-        return comfort(p,t,y,scale+audio);
-    case DisplayTone::Celebrate:
-        p.origin(160,y,scale+audio);
-        return celebrate(p,t);
-    default: return talk(p,t,f.level);
-    }
-}
-} // namespace status_art
+};
+} // namespace ring

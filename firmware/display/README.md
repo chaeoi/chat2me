@@ -2,10 +2,10 @@
 
 ESP-IDF firmware for the Waveshare ESP32-S3 LCD status display.
 
-The firmware initializes the board PMU, LCD, backlight, and LVGL UI. It reads newline-delimited JSON status updates from the USB Serial/JTAG console:
+The firmware initializes the board PMU, LCD, backlight and SPI DMA transfers. It reads newline-delimited JSON status updates from the USB Serial/JTAG console:
 
 ```json
-{"state":"speaking","expression":"gentle","levels":"01478520","gaze":"left"}
+{"state":"speaking","expression":"gentle","levels":"01478520","playback_id":"123"}
 ```
 
 Supported states:
@@ -16,15 +16,18 @@ Supported states:
 - `speaking`
 - `error`
 
-The display draws status symbols locally in the existing 272 x 192 refresh region. A line must fit in 1023 bytes before the newline. USB packets may split a message. The receiver discards oversized lines and resumes on the next line.
+The camera above the 320 × 480 display serves as the robot's eyes. The panel draws a continuous light ring on black, centered in a 320 × 320 square. It has no persistent text or logo.
 
-- Idle shows a floating crescent and clouds. Listening follows the speaker with a microphone and sound waves. Thinking uses three moving dots inside a speech bubble. Errors show a red stop sign.
-- Normal speech uses a waveform. The speaking tones `curious`, `confused`, `surprised`, `happy`, `gentle` and `celebrate` show an exclamation, a question mark, a lightning bolt, a star, a heart and a party horn respectively.
-- Chinese captions describe the activity. The panel updates the caption on a state or tone change. Each refresh uses one timestamp and loudness sample across all LVGL strips.
-- `playback_id` identifies a new audio segment. Distinct segments with identical loudness data restart their envelope. Repeated heartbeats keep the same ID and playback position.
-- `levels` contains up to 320 loudness digits from 0 to 9, one per 50 ms of mono PCM. Repeated heartbeats keep the current playback position.
-- `gaze` moves the microphone left, right or center while listening. Without a heartbeat the display returns to idle after six seconds. Thinking has a separate 15 second limit.
-- USB logs report frames, elapsed milliseconds, maximum refresh interval, average drawing time and refreshed pixels for continuous refresh windows. Idle breathing runs at a lower cadence. Active symbols measured about 25 completed refreshes per second on the same hardware.
+- Idle drifts slowly through blue and pink. Listening shifts the cyan highlight toward the speaker using `gaze` (`left`, `right` or `center`). Thinking tightens the ring and sends two purple highlights around it. Errors pulse red.
+- During speech, the ring responds to loudness and `expression`. The available tones are `neutral`, `happy`, `gentle`, `curious`, `surprised`, `confused` and `celebrate`. Entering `curious` shows a gold exclamation mark for about a second. Keeping this tone across multiple audio segments does not repeat the mark.
+- `levels` holds up to 320 loudness digits from 0 to 9, one per 50 ms. A new `playback_id` restarts the envelope even for identical levels. Heartbeats preserve playback position.
+- A line may contain up to 1023 bytes before the newline, split across multiple USB packets. The receiver discards oversized lines and resumes on the next line. Without a heartbeat the display returns to idle after six seconds. Thinking has an additional 15 second limit.
+
+## Rendering
+
+Both cores compute radial light profiles from one motion snapshot. A precomputed quadrant map and the exclamation mask live in PSRAM. Two 16-line DMA buffers let one strip transfer while the other is drawn. The panel is cleared on boot, so each strip can omit corners outside the ring. This sends 85,120 RGB565 pixels per frame at 80 MHz SPI.
+
+USB logs report completed frames, elapsed time, maximum frame interval, average drawing time including transfer, profile preparation time (all times in milliseconds) and pixels per frame. Active animation targets 25 fps. Idle slows to about 8.33 fps and wakes on a state change. See the [board measurements](../../benchmarks/ring-display.md).
 
 ## Preview
 
@@ -34,13 +37,11 @@ Run from the repository root with a C++11 compiler, Python, NumPy and Pillow wit
 python3 firmware/display/tools/preview.py
 ```
 
-Open `build/status-animation/preview.html` to select an animation. The gallery and `overview.png` use the firmware's RGB565 rasterizer, logo and captions with simulated loudness and direction. The executable also checks geometry and compares full-frame vs. strip rendering.
-
-The checked-in masks in `main/status_labels.h` contain the existing logo and five captions rendered with Noto Sans CJK SC. To change the captions, edit `tools/labels.py` and run `python3 firmware/display/tools/labels.py /path/to/NotoSansCJK-Regular.ttc`. Firmware builds do not need a font installation.
+Open `build/status-animation/preview.html` to select an animation. The gallery and `overview.png` use the firmware's RGB565 renderer with simulated loudness and direction. The executable also checks geometry and compares full-frame output to the packed strips sent to the panel.
 
 ## Build And Flash
 
-Stop `chat2me-relay` before flashing and restart it afterwards. The app expects the ESP-IDF bootloader and partition layout in this directory.
+Stop `chat2me-relay` before flashing and restart it afterwards. Use `app-flash` in place of `flash` to update only the application on a board that already has the matching bootloader and partition table. The app expects the ESP-IDF bootloader and partition layout in this directory.
 
 ```bash
 . /opt/esp-idf-v5.5.4/export.sh

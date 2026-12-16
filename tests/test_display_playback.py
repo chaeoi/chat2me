@@ -39,14 +39,14 @@ def test_relay_preserves_playback_identity_for_identical_levels(core, monkeypatc
     assert sent[0]["levels"] == sent[1]["levels"]
 
 
-def test_status_geometry_remains_within_existing_refresh_region(tmp_path):
+def test_ring_stays_inside_panel_and_strips_match_full_frames(tmp_path):
     if not shutil.which("g++"):
         pytest.skip("C++ compiler required for shared display renderer verification")
     binary = tmp_path / "preview"
     subprocess.run(["g++", "-std=c++11", "-O2", "-Wall", "-Wextra", "-pedantic",
                     str(ROOT / "firmware/display/tools/preview.cpp"), "-o", str(binary)], check=True)
     result = subprocess.run([str(binary)], capture_output=True, text=True, check=True)
-    assert "geometry valid" in result.stderr
+    assert "geometry valid for 11 animations and strip rendering" in result.stderr
 
 
 @pytest.mark.parametrize("angle,expected", [(0, "center"), (45, "right"), (120, "right"),

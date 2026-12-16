@@ -15,17 +15,17 @@ subprocess.run(["g++", "-std=c++11", "-O2", "-Wall", "-Wextra", "-pedantic",
                 str(Path(__file__).with_suffix(".cpp")), "-o", str(binary)], check=True)
 subprocess.run([str(binary)], check=True)
 modes = [
-    (0, "待机", "月牙与云朵慢慢浮动，星光交替明暗。"),
-    (1, "倾听", "麦克风跟随说话方向，声源一侧的波纹更亮。"),
-    (2, "思考", "气泡里的三个点依次跳动，等待生成回答。"),
-    (3, "说话", "声波跟随声音起伏。此处用模拟响度演示。"),
-    (6, "疑问", "要你补充信息时，大感叹号弹起，向两边发散光线。"),
-    (8, "困惑", "没理解或无法确认时，问号轻轻左右摇摆。"),
-    (7, "惊讶", "闪电快速跳动，橙色光线随之弹开。"),
-    (4, "开心", "星星浮动、眨眼，周围的星光交替闪烁。"),
-    (9, "庆祝", "礼花筒喷出彩带和碎纸，庆祝好消息。"),
-    (5, "安慰", "大心轻轻跳两下，小心向上飘。"),
-    (10, "出错", "红色叉号短促晃动后停稳，等待恢复。"),
+    (0, "待机", "蓝紫和粉色沿环缓慢流动，光带轻轻舒展。"),
+    (1, "倾听", "青色光带向声源一侧靠近并提亮。"),
+    (2, "思考", "光环收紧，两道紫色亮纹加速绕行。"),
+    (3, "说话", "波峰随声音起伏，余波在环上散开。这里用模拟响度演示。"),
+    (6, "追问", "光环转为琥珀色，中央的金色感叹号弹出一次，约一秒后消退。"),
+    (8, "困惑", "紫红光环左右摆动。"),
+    (7, "惊讶", "橙色光带向外弹开，再随语音起伏。"),
+    (4, "开心", "金色光带泛起连续的小波峰。"),
+    (9, "庆祝", "金粉色波峰向外舒展成花瓣。"),
+    (5, "安慰", "起伏放缓，暖粉色的光沿弧线缓缓流动。"),
+    (10, "出错", "光环收拢，红光反复明暗变化。"),
 ]
 gallery = []
 overview = Image.new("RGB", (4*320+5*14, 3*480+4*14), "#151f35")
@@ -46,7 +46,7 @@ for pos, (index, name, description) in enumerate(modes):
 overview.save(output / "overview.png")
 (output / "preview.html").write_text("""<!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>小银 · 状态动画</title>
+<title>小银 · 面屏光环</title>
 <style>
 *{box-sizing:border-box}body{margin:0;display:grid;place-items:center;min-height:100svh;background:#101626;color:#f5f8ff;font:16px system-ui,sans-serif}
 main{width:min(94vw,800px);display:grid;grid-template-columns:320px 1fr;gap:7%;align-items:center;padding:32px 0}
@@ -73,5 +73,5 @@ function select(i){
  Array.from(nav.children).forEach((b,k)=>b.setAttribute('aria-pressed',String(i===k)));
 }
 modes.forEach(([name],i)=>{const b=document.createElement('button');b.textContent=name;b.onclick=()=>select(i);nav.appendChild(b)});
-select(4);
+select(0);
 </script></html>""", encoding="utf-8")

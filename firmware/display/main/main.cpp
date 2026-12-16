@@ -1,9 +1,11 @@
-#include <stdio.h>
-#include <initializer_list>
+#include <cstdio>
+#include <cstring>
+#include <new>
 #include "cJSON.h"
 #include "driver/usb_serial_jtag.h"
-#include <string.h>
-
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "bsp_axp2101.h"
 #include "bsp_display.h"
 #include "bsp_i2c.h"
@@ -12,82 +14,37 @@
 #include "esp_io_expander_tca9554.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
-#include "esp_system.h"
+#include "esp_timer.h"
 #include "status_animation.h"
-#include "lv_port.h"
 
-#define EXAMPLE_DISPLAY_ROTATION LV_DISP_ROT_NONE
-#define EXAMPLE_LCD_H_RES 320
-#define EXAMPLE_LCD_V_RES 480
-#define LCD_BUFFER_PIXELS (EXAMPLE_LCD_H_RES * EXAMPLE_LCD_V_RES)
-#define LCD_TRANSFER_PIXELS (LCD_BUFFER_PIXELS / 10)
-#define LCD_TRANSFER_BYTES (LCD_TRANSFER_PIXELS * sizeof(uint16_t))
+namespace {
+using ring::band;
+constexpr int transfer_bytes = ring::width * band * sizeof(uint16_t);
+constexpr int line_size = 1024;
+constexpr auto TAG = "chat2me_display";
 
-#define BOOT_PATTERN_MS 120
-#define BOOT_PATTERN_LINES 32
-#define DISPLAY_LINE_SIZE 1024
-#define DISPLAY_BRIGHTNESS 100
-#define THINKING_TIMEOUT_MS 15000
-#define ANIMATION_FRAME_MS 33
-#define STARTUP_REFRESH_COUNT 8
-#define STARTUP_REFRESH_DELAY_MS 140
-#define UI_INIT_RETRY_COUNT 60
-#define UI_INIT_LOCK_TIMEOUT_MS 500
-#define UI_INIT_RETRY_DELAY_MS 100
+esp_io_expander_handle_t expander_handle;
+esp_lcd_panel_io_handle_t io_handle;
+esp_lcd_panel_handle_t panel_handle;
+SemaphoreHandle_t dma_done, state_lock, profiles_done;
+TaskHandle_t render_task, worker;
+uint16_t *buffers[2];
+ring::Renderer renderer;
+ring::Motion motion;
+ring::Geometry *geometry;
 
-static const char *TAG = "chat2me_display";
+struct Status {
+    DisplayState state=DisplayState::Idle;
+    DisplayTone tone=DisplayTone::Neutral;
+    int side=0;
+    uint32_t heartbeat=0, changed=0, start=0;
+    char levels[321]={};
+    char id[40]={};
+} status;
 
-static esp_io_expander_handle_t expander_handle = NULL;
-static esp_lcd_panel_io_handle_t io_handle = NULL;
-static esp_lcd_panel_handle_t panel_handle = NULL;
-static lv_disp_t *lvgl_disp = NULL;
+uint32_t clock_ms() { return uint32_t(esp_timer_get_time()/1000); }
 
-static lv_obj_t *root = NULL;
-static bool ui_ready = false;
-static bool backlight_enabled = false;
-
-static char current_state[24] = "idle";
-static uint32_t state_changed_ms = 0;
-
-static lv_color_t color_bg = lv_color_hex(status_art::background);
-
-extern "C" void app_main(void);
-void lv_port_init(void);
-static void set_display_state_locked(const char *state);
-static void apply_state_ui(void);
-static void animate_cb(lv_timer_t *timer);
-static void force_display_refresh_locked(void);
-
-static void draw_boot_pattern(void)
-{
-    uint16_t *band = (uint16_t *)heap_caps_malloc(
-        EXAMPLE_LCD_H_RES * BOOT_PATTERN_LINES * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    if (!band) {
-        ESP_LOGW(TAG, "boot pattern band allocation failed");
-        return;
-    }
-
-    ESP_LOGI(TAG, "clearing display");
-    for (int y = 0; y < EXAMPLE_LCD_V_RES; y += BOOT_PATTERN_LINES) {
-        int h = BOOT_PATTERN_LINES;
-        if (y + h > EXAMPLE_LCD_V_RES) {
-            h = EXAMPLE_LCD_V_RES - y;
-        }
-
-        for (int row = 0; row < h; ++row) {
-            for (int x = 0; x < EXAMPLE_LCD_H_RES; ++x) {
-                band[row * EXAMPLE_LCD_H_RES + x] = 0x0000;
-            }
-        }
-
-        ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel_handle, 0, y, EXAMPLE_LCD_H_RES, y + h, band));
-    }
-
-    vTaskDelay(pdMS_TO_TICKS(BOOT_PATTERN_MS));
-    heap_caps_free(band);
-}
-
-static void io_expander_init(i2c_master_bus_handle_t bus_handle)
+void io_expander_init(i2c_master_bus_handle_t bus_handle)
 {
     ESP_ERROR_CHECK(esp_io_expander_new_i2c_tca9554(
         bus_handle, ESP_IO_EXPANDER_I2C_TCA9554_ADDRESS_000, &expander_handle));
@@ -98,71 +55,13 @@ static void io_expander_init(i2c_master_bus_handle_t bus_handle)
     vTaskDelay(pdMS_TO_TICKS(200));
 }
 
-void lv_port_init(void)
+const char *field(cJSON *obj, const char *name)
 {
-    lvgl_port_cfg_t port_cfg = {};
-    port_cfg.task_priority = 4;
-    port_cfg.task_stack = 1024 * 5;
-    port_cfg.task_affinity = 1;
-    port_cfg.task_max_sleep_ms = 500;
-    port_cfg.timer_period_ms = 5;
-    lvgl_port_init(&port_cfg);
-
-    lvgl_port_display_cfg_t disp_cfg = {};
-    disp_cfg.io_handle = io_handle;
-    disp_cfg.panel_handle = panel_handle;
-    disp_cfg.buffer_size = LCD_TRANSFER_PIXELS * 2;
-    disp_cfg.sw_rotate = EXAMPLE_DISPLAY_ROTATION;
-    disp_cfg.hres = EXAMPLE_LCD_H_RES;
-    disp_cfg.vres = EXAMPLE_LCD_V_RES;
-    disp_cfg.trans_size = LCD_TRANSFER_PIXELS;
-    disp_cfg.draw_wait_cb = NULL;
-    disp_cfg.flags.buff_dma = false;
-    disp_cfg.flags.buff_spiram = true;
-
-    if (disp_cfg.sw_rotate == LV_DISP_ROT_180 || disp_cfg.sw_rotate == LV_DISP_ROT_NONE) {
-        disp_cfg.hres = EXAMPLE_LCD_H_RES;
-        disp_cfg.vres = EXAMPLE_LCD_V_RES;
-    } else {
-        disp_cfg.hres = EXAMPLE_LCD_V_RES;
-        disp_cfg.vres = EXAMPLE_LCD_H_RES;
-    }
-    lvgl_disp = lvgl_port_add_disp(&disp_cfg);
+    const char *s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(obj, name));
+    return s ? s : "";
 }
 
-static int smooth_follow(int current, int target, int divisor)
-{
-    int delta = target - current;
-    if (delta == 0) {
-        return current;
-    }
-    int step = delta / divisor;
-    if (step == 0) {
-        step = delta > 0 ? 1 : -1;
-    }
-    return current + step;
-}
-
-static StatusFrame frame = {};
-static status_art::Canvas canvas;
-static char tone[24] = "neutral";
-static char envelope[321] = "";
-static char playback_id[40] = "";
-static int gaze = 0, target_gaze = 0;
-static uint32_t heartbeat_ms = 0, audio_start_ms = 0, visual_start_ms = 0;
-static uint32_t last_draw_ms = 0;
-static int visual_key = -1;
-
-static DisplayState display_state()
-{
-    if (!strcmp(current_state,"listening")) return DisplayState::Listening;
-    if (!strcmp(current_state,"thinking")) return DisplayState::Thinking;
-    if (!strcmp(current_state,"speaking")) return DisplayState::Speaking;
-    if (!strcmp(current_state,"error")) return DisplayState::Error;
-    return DisplayState::Idle;
-}
-
-static DisplayTone display_tone()
+DisplayTone parse_tone(const char *tone)
 {
     if (!strcmp(tone,"happy")) return DisplayTone::Happy;
     if (!strcmp(tone,"gentle")) return DisplayTone::Gentle;
@@ -173,244 +72,222 @@ static DisplayTone display_tone()
     return DisplayTone::Neutral;
 }
 
-static void paint_status(lv_event_t *event)
+void handle_line(const char *line)
 {
-    static_assert(LV_COLOR_DEPTH == 16 && LV_COLOR_16_SWAP, "RGB565 swapped panel required");
-    auto *ctx = lv_event_get_draw_ctx(event);
-    const auto *buf = ctx->buf_area;
-    const auto *clip = ctx->clip_area;
-    canvas.surface = {
-        static_cast<uint8_t *>(ctx->buf), buf->x1, buf->y1, lv_area_get_width(buf),
-        clip->x1, clip->y1, clip->x2+1, clip->y2+1,
-    };
-    status_art::chrome(canvas.surface, frame);
-    if (clip->y2 >= status_art::top && clip->y1 < status_art::top + status_art::areaHeight)
-        status_art::draw(canvas, frame);
-}
-
-static void render_status(uint32_t now)
-{
-    using namespace status_art;
-    if (!root) return;
-    auto state = display_state();
-    auto expression = state == DisplayState::Speaking ? display_tone() : DisplayTone::Neutral;
-    bool changed = state != frame.state || expression != frame.tone;
-    if (!changed && state == DisplayState::Idle && now-last_draw_ms < 100) return;
-    last_draw_ms = now;
-    gaze = smooth_follow(gaze, state == DisplayState::Listening ? target_gaze : 0, 4);
-    // Freeze time and level for all LVGL strips belonging to the same refresh.
-    unsigned index = (now-audio_start_ms)/50;
-    int target = index < strlen(envelope) ? envelope[index]-'0' : 0;
-    float level = frame.level + (target-frame.level)*(target>frame.level ? .72f : .40f);
-    if (state != DisplayState::Speaking) level = 0;
-    frame = {state, expression, now-visual_start_ms, gaze, level};
-
-    const lv_area_t animated = {left, top, left+areaWidth-1, top+areaHeight-1};
-    lv_obj_invalidate_area(root, &animated);
-    if (changed) {
-        const lv_area_t label = {108,367,211,398};
-        lv_obj_invalidate_area(root, &label);
-    }
-}
-
-static void build_ui(void)
-{
-    root = lv_scr_act();
-    lv_obj_remove_style_all(root);
-    lv_obj_clear_flag(root, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_bg_opa(root, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(root, color_bg, 0);
-    lv_obj_add_event_cb(root, paint_status, LV_EVENT_DRAW_MAIN, NULL);
-}
-
-static void ensure_ui_ready_locked(void)
-{
-    if (ui_ready) {
-        return;
-    }
-
-    build_ui();
-    set_display_state_locked("idle");
-    apply_state_ui();
-    lv_timer_create(animate_cb, ANIMATION_FRAME_MS, NULL);
-    animate_cb(NULL);
-    force_display_refresh_locked();
-    ui_ready = true;
-    ESP_LOGI(TAG, "ui ready");
-}
-
-static bool initialize_ui_with_retry(void)
-{
-    for (int attempt = 1; attempt <= UI_INIT_RETRY_COUNT; ++attempt) {
-        if (lvgl_port_lock(UI_INIT_LOCK_TIMEOUT_MS)) {
-            ensure_ui_ready_locked();
-            force_display_refresh_locked();
-            lvgl_port_unlock();
-            return true;
-        }
-
-        ESP_LOGW(TAG, "ui init lock timeout, retry %d/%d", attempt, UI_INIT_RETRY_COUNT);
-        vTaskDelay(pdMS_TO_TICKS(UI_INIT_RETRY_DELAY_MS));
-    }
-
-    return false;
-}
-
-static void set_display_state_locked(const char *state)
-{
-    strncpy(current_state, state, sizeof(current_state) - 1);
-    current_state[sizeof(current_state) - 1] = '\0';
-    state_changed_ms = lv_tick_get();
-    visual_start_ms = state_changed_ms;
-    visual_key = -1;
-    last_draw_ms = 0;
-}
-
-static void apply_state_ui(void)
-{
-    render_status(lv_tick_get());
-}
-
-static void animate_cb(lv_timer_t *timer)
-{
-    (void)timer;
-    uint32_t now = lv_tick_get();
-    bool thinking = strcmp(current_state, "thinking") == 0;
-
-    if ((thinking && now - state_changed_ms > THINKING_TIMEOUT_MS) ||
-        (strcmp(current_state, "idle") && now - heartbeat_ms > 6000)) {
-        set_display_state_locked("idle");
-        apply_state_ui();
-    }
-
-    render_status(now);
-}
-
-static void force_display_refresh_locked(void)
-{
-    if (!root || !lvgl_disp) {
-        return;
-    }
-    lv_obj_invalidate(root);
-    lv_refr_now(lvgl_disp);
-}
-
-static void startup_refresh_task(void *arg)
-{
-    (void)arg;
-    for (int i = 0; i < STARTUP_REFRESH_COUNT; i++) {
-        vTaskDelay(pdMS_TO_TICKS(STARTUP_REFRESH_DELAY_MS));
-        if (lvgl_port_lock(250)) {
-            esp_err_t err = esp_lcd_panel_disp_on_off(panel_handle, true);
-            if (err != ESP_OK) {
-                ESP_LOGW(TAG, "display on retry failed: %s", esp_err_to_name(err));
-            }
-            ensure_ui_ready_locked();
-            apply_state_ui();
-            animate_cb(NULL);
-            force_display_refresh_locked();
-            lvgl_port_unlock();
-            if (!backlight_enabled) {
-                bsp_display_set_brightness(DISPLAY_BRIGHTNESS);
-                backlight_enabled = true;
-            }
-        }
-    }
-    vTaskDelete(NULL);
-}
-
-static const char *field(cJSON *obj, const char *name, const char *fallback)
-{
-    const char *s = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(obj, name));
-    return s ? s : fallback;
-}
-
-static void handle_line(const char *line)
-{
-    cJSON *obj = cJSON_Parse(line);
+    cJSON *obj=cJSON_Parse(line);
     if (!obj) return;
-    const char *state = field(obj, "state", "");
-    if (*state && lvgl_port_lock(100)) {
-        heartbeat_ms = lv_tick_get();
-        const char *next_tone = field(obj, "expression", "neutral");
-        const char *levels = field(obj, "levels", "");
-        bool changed = strcmp(state,current_state) || strcmp(tone,next_tone);
-        if (strcmp(state,current_state)) set_display_state_locked(state);
-        const char *next_id = field(obj, "playback_id", "");
-        if (changed || strcmp(levels,envelope) || (*next_id && strcmp(next_id,playback_id))) {
-            strlcpy(tone, next_tone, sizeof(tone));
-            strlcpy(envelope, levels, sizeof(envelope));
-            envelope[strspn(envelope,"0123456789")] = 0;
-            strlcpy(playback_id, next_id, sizeof(playback_id));
-            audio_start_ms = heartbeat_ms;
-        }
-        const char *side = field(obj, "gaze", "");
-        target_gaze = !strcmp(side,"left") ? -11 : !strcmp(side,"right") ? 11 : 0;
-        int next_key = (int)display_state()*16 +
-            (display_state() == DisplayState::Speaking ? (int)display_tone() : 0);
-        if (next_key != visual_key) {
-            visual_key = next_key;
-            visual_start_ms = heartbeat_ms;
-        }
-        if (changed) {
-            apply_state_ui();
-            ESP_LOGI(TAG, "state=%s expression=%s levels=%u", current_state, tone, (unsigned)strlen(envelope));
-        }
-        lvgl_port_unlock();
+    const char *name=field(obj,"state");
+    DisplayState state;
+    if (!strcmp(name,"speaking")) state=DisplayState::Speaking;
+    else if (!strcmp(name,"listening")) state=DisplayState::Listening;
+    else if (!strcmp(name,"thinking")) state=DisplayState::Thinking;
+    else if (!strcmp(name,"error")) state=DisplayState::Error;
+    else if (!strcmp(name,"idle")) state=DisplayState::Idle;
+    else { cJSON_Delete(obj); return; }
+
+    const char *expression=field(obj,"expression");
+    DisplayTone tone=state==DisplayState::Speaking ? parse_tone(expression) : DisplayTone::Neutral;
+    const char *gaze=field(obj,"gaze");
+    int side=!strcmp(gaze,"left") ? -1 : !strcmp(gaze,"right") ? 1 : 0;
+    const char *levels=field(obj,"levels"), *id=field(obj,"playback_id");
+    size_t count=std::min(sizeof(status.levels)-1,strspn(levels,"0123456789"));
+
+    xSemaphoreTake(state_lock,portMAX_DELAY);
+    const uint32_t now=clock_ms();
+    bool changed=state!=status.state || tone!=status.tone;
+    bool wake=status.state==DisplayState::Idle && state!=DisplayState::Idle;
+    bool started=changed || (id[0] && strncmp(id,status.id,sizeof(status.id)-1)) ||
+                 strlen(status.levels)!=count || memcmp(levels,status.levels,count);
+    if (started) {
+        memcpy(status.levels,levels,count);
+        status.levels[count]=0;
+        strlcpy(status.id,id,sizeof(status.id));
+        status.start=now;
+    }
+    if (state!=status.state) status.changed=now;
+    status.heartbeat=now;
+    status.state=state;
+    status.tone=tone;
+    status.side=side;
+    xSemaphoreGive(state_lock);
+    if(wake) xTaskNotifyGive(render_task);
+    if(changed || started) {
+        ESP_LOGI(TAG,"state=%s expression=%s levels=%u gaze=%d",name,
+                 *expression?expression:"neutral",unsigned(count),side);
     }
     cJSON_Delete(obj);
 }
 
-static void uart_task(void *arg)
+void uart_task(void *)
 {
-    // A JSON event may span several 64-byte USB packets. Discard overlong
-    // events until the next newline without interpreting their suffix.
-    char line[DISPLAY_LINE_SIZE];
+    char line[line_size];
     uint8_t bytes[128];
-    size_t used = 0;
-    while (true) {
-        int count = usb_serial_jtag_read_bytes(bytes, sizeof(bytes), portMAX_DELAY);
-        for (int i = 0; i < count; ++i) {
-            if (bytes[i] == '\n') {
-                if (used && used < sizeof(line)) {
-                    line[used] = 0;
+    size_t used=0;
+    while(true) {
+        int count=usb_serial_jtag_read_bytes(bytes,sizeof(bytes),portMAX_DELAY);
+        for(int i=0;i<count;i++) {
+            if(bytes[i]=='\n') {
+                if(used && used<sizeof(line)) {
+                    line[used]=0;
                     handle_line(line);
                 }
-                used = 0;
-            } else if (used < sizeof(line)) {
-                line[used++] = (char)bytes[i];
+                used=0;
+            } else if(used<sizeof(line)) {
+                line[used++]=char(bytes[i]);
             }
         }
     }
 }
 
+bool IRAM_ATTR transfer_complete(esp_lcd_panel_io_handle_t,esp_lcd_panel_io_event_data_t *,void *)
+{
+    BaseType_t wake=pdFALSE;
+    xSemaphoreGiveFromISR(dma_done,&wake);
+    return wake==pdTRUE;
+}
+
+void wait_transfer()
+{
+    ESP_ERROR_CHECK(xSemaphoreTake(dma_done,pdMS_TO_TICKS(500))==pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT);
+}
+
+void send_band(int y,uint16_t *pixels,int inset=0)
+{
+    ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel_handle,inset,y,ring::width-inset,y+band,pixels));
+}
+
+void sample(ring::Motion &m, uint32_t &last)
+{
+    xSemaphoreTake(state_lock,portMAX_DELAY);
+    const uint32_t now=clock_ms();
+    if((status.state==DisplayState::Thinking && now-status.changed>15000) ||
+       (status.state!=DisplayState::Idle && now-status.heartbeat>6000)) {
+        status=Status{};
+        status.changed=now;
+    }
+    unsigned index=(now-status.start)/50;
+    int level=index<strlen(status.levels) ? status.levels[index]-'0' : 0;
+    auto state=status.state;
+    auto tone=status.tone;
+    int side=status.side;
+    xSemaphoreGive(state_lock);
+    m.tick(state,tone,side,level,now-last);
+    last=now;
+}
+
+void profile_task(void *)
+{
+    while(true) {
+        ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+        renderer.profiles(motion,ring::angles/2,ring::angles);
+        xSemaphoreGive(profiles_done);
+    }
+}
+
+void draw_task(void *)
+{
+    int margins[ring::width/band];
+    unsigned pixels=0;
+    for(int y=0;y<ring::width;y+=band) {
+        int inset=ring::margin(y);
+        margins[y/band]=inset;
+        pixels+=band*(ring::width-2*inset);
+    }
+    uint32_t last=clock_ms()-40;
+    uint32_t start=0,previous=0,count=0,peak=0,cost=0,prep=0;
+    bool first=true;
+    TickType_t deadline=xTaskGetTickCount();
+    while(true) {
+        uint32_t begin=clock_ms();
+        sample(motion,last);
+        // Both cores read the same snapshot until the second half is ready.
+        xTaskNotifyGive(worker);
+        renderer.profiles(motion,0,ring::angles/2);
+        xSemaphoreTake(profiles_done,portMAX_DELAY);
+        renderer.finish(motion);
+        uint32_t ready=clock_ms();
+        for(int y=0;y<ring::width;y+=band) {
+            uint16_t *buf=buffers[(y/band)%2];
+            int inset=margins[y/band];
+            renderer.rows(*geometry,buf,y,band,inset);
+            if(y) wait_transfer();
+            send_band(y+ring::top,buf,inset);
+        }
+        wait_transfer();
+        uint32_t now=clock_ms();
+        if(first) {
+            bsp_display_set_brightness(100);
+            ESP_LOGI(TAG,"ring ready, internal free=%u",unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
+            first=false;
+            start=now;
+        } else {
+            ++count;
+            peak=std::max(peak,now-previous);
+            cost+=now-begin;
+            prep+=ready-begin;
+            if(now-start>=3000) {
+                ESP_LOGI(TAG,"refresh: frames=%u span=%u peak=%u draw=%u prep=%u px=%u",
+                    unsigned(count),unsigned(now-start),unsigned(peak),unsigned(cost/count),
+                    unsigned(prep/count),pixels);
+                start=now;
+                count=peak=cost=prep=0;
+            }
+        }
+        previous=now;
+        // A notification interrupts the idle delay immediately on wake.
+        bool idle=motion.previous==DisplayState::Idle && motion.age>.6f;
+        deadline+=pdMS_TO_TICKS(idle?120:40);
+        int32_t ticks=int32_t(deadline-xTaskGetTickCount());
+        if(ticks>0) {
+            if(ulTaskNotifyTake(pdTRUE,ticks)) deadline=xTaskGetTickCount();
+        } else {
+            deadline=xTaskGetTickCount();
+            taskYIELD();
+        }
+    }
+}
+} // namespace
+
 extern "C" void app_main(void)
 {
     bsp_display_backlight_force_off();
-    // A serial open can reset the S3. Queue the first event while the LCD
-    // and power rails settle, then process it after LVGL becomes available.
-    usb_serial_jtag_driver_config_t cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
-    cfg.rx_buffer_size = DISPLAY_LINE_SIZE * 2;
+    // Opening the USB serial port may reset the S3. Buffer the first
+    // heartbeat while power, panel and the coordinate map are coming up.
+    usb_serial_jtag_driver_config_t cfg=USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+    cfg.rx_buffer_size=line_size*2;
     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&cfg));
 
-    i2c_master_bus_handle_t i2c_bus_handle = bsp_i2c_init();
-
-    ESP_ERROR_CHECK(bsp_axp2101_init(i2c_bus_handle));
-    io_expander_init(i2c_bus_handle);
+    i2c_master_bus_handle_t bus=bsp_i2c_init();
+    ESP_ERROR_CHECK(bsp_axp2101_init(bus));
+    io_expander_init(bus);
     bsp_display_brightness_init();
     bsp_display_set_brightness(0);
-    bsp_display_init(&io_handle, &panel_handle, LCD_TRANSFER_BYTES);
-    draw_boot_pattern();
+    bsp_display_init(&io_handle,&panel_handle,transfer_bytes);
 
-    lv_port_init();
-
-    if (!initialize_ui_with_retry()) {
-        ESP_LOGE(TAG, "ui init failed after retries, restarting");
-        esp_restart();
+    state_lock=xSemaphoreCreateMutex();
+    dma_done=xSemaphoreCreateBinary();
+    profiles_done=xSemaphoreCreateBinary();
+    ESP_ERROR_CHECK(state_lock && dma_done && profiles_done ? ESP_OK : ESP_ERR_NO_MEM);
+    esp_lcd_panel_io_callbacks_t callbacks={};
+    callbacks.on_color_trans_done=transfer_complete;
+    ESP_ERROR_CHECK(esp_lcd_panel_io_register_event_callbacks(io_handle,&callbacks,nullptr));
+    for(auto &buf:buffers) {
+        buf=static_cast<uint16_t *>(heap_caps_calloc(1,transfer_bytes,MALLOC_CAP_DMA|MALLOC_CAP_INTERNAL));
+        ESP_ERROR_CHECK(buf ? ESP_OK : ESP_ERR_NO_MEM);
     }
-    bsp_display_set_brightness(DISPLAY_BRIGHTNESS);
-    backlight_enabled = true;
-
-    xTaskCreate(startup_refresh_task, "display_startup_refresh", 4096, NULL, 5, NULL);
-    xTaskCreate(uart_task, "uart_status", 6144, NULL, 8, NULL);
+    for(int y=0;y<ring::height;y+=band) {
+        send_band(y,buffers[0]);
+        wait_transfer();
+    }
+    void *storage=heap_caps_malloc(sizeof(ring::Geometry),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    ESP_ERROR_CHECK(storage ? ESP_OK : ESP_ERR_NO_MEM);
+    geometry=new(storage) ring::Geometry;
+    geometry->init();
+    renderer.init();
+    ESP_ERROR_CHECK(xTaskCreatePinnedToCore(profile_task,"profiles",4096,nullptr,4,&worker,0)==pdPASS
+                    ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreatePinnedToCore(draw_task,"ring",6144,nullptr,4,&render_task,1)==pdPASS
+                    ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreate(uart_task,"uart_status",6144,nullptr,8,nullptr)==pdPASS
+                    ? ESP_OK : ESP_ERR_NO_MEM);
 }
