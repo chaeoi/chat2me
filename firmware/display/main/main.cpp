@@ -29,8 +29,12 @@ esp_lcd_panel_handle_t panel_handle;
 SemaphoreHandle_t dma_done, state_lock, profiles_done;
 TaskHandle_t render_task, worker;
 uint16_t *buffers[2];
-ring::Renderer renderer;
-ring::Motion motion;
+// The drawing task owns the front profiles until the last strip completes.
+// Only the profile task writes the back copy. No full frame is buffered.
+struct Frame {
+    ring::Renderer renderer;
+    uint32_t prep_us;
+} frames[2];
 ring::Geometry *geometry;
 
 struct Status {
@@ -95,7 +99,6 @@ void handle_line(const char *line)
     xSemaphoreTake(state_lock,portMAX_DELAY);
     const uint32_t now=clock_ms();
     bool changed=state!=status.state || tone!=status.tone;
-    bool wake=status.state==DisplayState::Idle && state!=DisplayState::Idle;
     bool started=changed || (id[0] && strncmp(id,status.id,sizeof(status.id)-1)) ||
                  strlen(status.levels)!=count || memcmp(levels,status.levels,count);
     if (started) {
@@ -110,7 +113,6 @@ void handle_line(const char *line)
     status.tone=tone;
     status.side=side;
     xSemaphoreGive(state_lock);
-    if(wake) xTaskNotifyGive(render_task);
     if(changed || started) {
         ESP_LOGI(TAG,"state=%s expression=%s levels=%u gaze=%d",name,
                  *expression?expression:"neutral",unsigned(count),side);
@@ -177,11 +179,22 @@ void sample(ring::Motion &m, uint32_t &last)
 
 void profile_task(void *)
 {
-    while(true) {
+    ring::Motion motion;
+    uint32_t last=clock_ms()-ring::frameUs/1000;
+    for(int back=0;;back^=1) {
         ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
-        renderer.profiles(motion,ring::angles/2,ring::angles);
+        int64_t begin=esp_timer_get_time();
+        sample(motion,last);
+        auto &frame=frames[back];
+        frame.renderer.prepare(motion);
+        frame.prep_us=uint32_t(esp_timer_get_time()-begin);
         xSemaphoreGive(profiles_done);
     }
+}
+
+void frame_tick(void *)
+{
+    xTaskNotifyGive(render_task);
 }
 
 void draw_task(void *)
@@ -193,57 +206,56 @@ void draw_task(void *)
         margins[y/band]=inset;
         pixels+=band*(ring::width-2*inset);
     }
-    uint32_t last=clock_ms()-40;
-    uint32_t start=0,previous=0,count=0,peak=0,cost=0,prep=0;
-    bool first=true;
-    TickType_t deadline=xTaskGetTickCount();
-    while(true) {
-        uint32_t begin=clock_ms();
-        sample(motion,last);
-        // Both cores read the same snapshot until the second half is ready.
-        xTaskNotifyGive(worker);
-        renderer.profiles(motion,0,ring::angles/2);
+    esp_timer_create_args_t args={};
+    args.callback=frame_tick;
+    args.name="ring_tick";
+    args.skip_unhandled_events=true;
+    esp_timer_handle_t timer;
+    ESP_ERROR_CHECK(esp_timer_create(&args,&timer));
+    int64_t start=0,previous=0;
+    unsigned count=0,peak=0,cost=0,prep=0,over=0;
+    xTaskNotifyGive(worker);
+    for(int front=0;; front^=1) {
+        // A single periodic clock paces every state, including idle. Discard
+        // stale timer ticks after a stall instead of queuing old frames.
+        if(previous) ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
         xSemaphoreTake(profiles_done,portMAX_DELAY);
-        renderer.finish(motion);
-        uint32_t ready=clock_ms();
+        if(!previous) ESP_ERROR_CHECK(esp_timer_start_periodic(timer,ring::frameUs));
+        int64_t begin=esp_timer_get_time();
+        const auto &frame=frames[front];
+        unsigned lit=0;
+        xTaskNotifyGive(worker);
         for(int y=0;y<ring::width;y+=band) {
             uint16_t *buf=buffers[(y/band)%2];
             int inset=margins[y/band];
-            renderer.rows(*geometry,buf,y,band,inset);
+            frame.renderer.rows(*geometry,buf,y,band,inset);
+            if(!previous) {
+                for(int i=0;i<band*(ring::width-2*inset);i++) lit+=buf[i]!=0;
+            }
             if(y) wait_transfer();
             send_band(y+ring::top,buf,inset);
         }
         wait_transfer();
-        uint32_t now=clock_ms();
-        if(first) {
+        int64_t now=esp_timer_get_time();
+        if(!previous) {
             bsp_display_set_brightness(100);
-            ESP_LOGI(TAG,"ring ready, internal free=%u",unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
-            first=false;
+            ESP_LOGI(TAG,"ring ready, first lit=%u, internal free=%u",lit,unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
             start=now;
         } else {
             ++count;
-            peak=std::max(peak,now-previous);
-            cost+=now-begin;
-            prep+=ready-begin;
-            if(now-start>=3000) {
-                ESP_LOGI(TAG,"refresh: frames=%u span=%u peak=%u draw=%u prep=%u px=%u",
-                    unsigned(count),unsigned(now-start),unsigned(peak),unsigned(cost/count),
-                    unsigned(prep/count),pixels);
+            unsigned interval=unsigned(now-previous);
+            peak=std::max(peak,interval);
+            over+=interval>ring::frameUs*11/10;
+            cost+=unsigned(now-begin);
+            prep+=frame.prep_us;
+            if(now-start>=2999000) {
+                ESP_LOGI(TAG,"refresh: frames=%u span=%u peak_us=%u draw_us=%u prep_us=%u over=%u px=%u",
+                    count,unsigned((now-start+500)/1000),peak,cost/count,prep/count,over,pixels);
                 start=now;
-                count=peak=cost=prep=0;
+                count=peak=cost=prep=over=0;
             }
         }
         previous=now;
-        // A notification interrupts the idle delay immediately on wake.
-        bool idle=motion.previous==DisplayState::Idle && motion.age>.6f;
-        deadline+=pdMS_TO_TICKS(idle?120:40);
-        int32_t ticks=int32_t(deadline-xTaskGetTickCount());
-        if(ticks>0) {
-            if(ulTaskNotifyTake(pdTRUE,ticks)) deadline=xTaskGetTickCount();
-        } else {
-            deadline=xTaskGetTickCount();
-            taskYIELD();
-        }
     }
 }
 } // namespace
@@ -283,7 +295,7 @@ extern "C" void app_main(void)
     ESP_ERROR_CHECK(storage ? ESP_OK : ESP_ERR_NO_MEM);
     geometry=new(storage) ring::Geometry;
     geometry->init();
-    renderer.init();
+    for(auto &frame:frames) frame.renderer.init();
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(profile_task,"profiles",4096,nullptr,4,&worker,0)==pdPASS
                     ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(draw_task,"ring",6144,nullptr,4,&render_task,1)==pdPASS

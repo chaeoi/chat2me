@@ -14,6 +14,9 @@ binary = output / "preview"
 subprocess.run(["g++", "-std=c++11", "-O2", "-Wall", "-Wextra", "-pedantic",
                 str(Path(__file__).with_suffix(".cpp")), "-o", str(binary)], check=True)
 subprocess.run([str(binary)], check=True)
+fps = int(subprocess.check_output([str(binary), "--fps"]))
+times = [i*1000//fps for i in range(round(4.8*fps)+1)]
+durations = [end-start for start, end in zip(times, times[1:])]
 modes = [
     (0, "待机", "蓝紫和粉色沿环缓慢流动，光带轻轻舒展。"),
     (1, "倾听", "青色光带向声源一侧靠近并提亮。"),
@@ -30,18 +33,17 @@ modes = [
 gallery = []
 overview = Image.new("RGB", (4*320+5*14, 3*480+4*14), "#151f35")
 for pos, (index, name, description) in enumerate(modes):
-    step = 120 if index == 0 else 40
-    raw = subprocess.check_output([str(binary), str(index), str(4800//step), str(step)])
+    raw = subprocess.check_output([str(binary), str(index), str(len(durations)), "0"])
     frames = []
     for pixels in np.frombuffer(raw, dtype=">u2").reshape(-1, 480, 320):
         r, g, b = pixels >> 11, (pixels >> 5) & 63, pixels & 31
         rgb = np.stack([r*255//31, g*255//63, b*255//31], axis=-1)
         frames.append(Image.fromarray(rgb.astype("uint8")))
     x = 14 + (pos % 4)*334 + (167 if pos >= 8 else 0)
-    overview.paste(frames[round((960 if index == 3 else 680)/step)], (x, 14+(pos//4)*494))
+    overview.paste(frames[round((.96 if index == 3 else .68)*fps)], (x, 14+(pos//4)*494))
     stream = io.BytesIO()
     frames[0].save(stream, "WEBP", save_all=True, append_images=frames[1:],
-                   lossless=True, method=2, duration=step, loop=0)
+                   lossless=True, method=2, duration=durations, loop=0)
     gallery.append([name, description, base64.b64encode(stream.getvalue()).decode()])
 overview.save(output / "overview.png")
 (output / "preview.html").write_text("""<!doctype html>

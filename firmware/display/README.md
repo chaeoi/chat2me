@@ -25,9 +25,11 @@ The camera above the 320 × 480 display serves as the robot's eyes. The panel dr
 
 ## Rendering
 
-Both cores compute radial light profiles from one motion snapshot. A precomputed quadrant map and the exclamation mask live in PSRAM. Two 16-line DMA buffers let one strip transfer while the other is drawn. The panel is cleared on boot, so each strip can omit corners outside the ring. This sends 85,120 RGB565 pixels per frame at 80 MHz SPI.
+A 33,333 µs timer drives the same 30 fps cadence in all states, including idle. The animation uses elapsed time for fades and phase advances. Core 0 builds the next frame's radial light profiles while core 1 samples the current profiles and sends the pixels to the LCD. The two profile buffers are exchanged only after both tasks finish. Fixed spatial dithering smooths the RGB565 gradients without alternating colors between frames.
 
-USB logs report completed frames, elapsed time, maximum frame interval, average drawing time including transfer, profile preparation time (all times in milliseconds) and pixels per frame. Active animation targets 25 fps. Idle slows to about 8.33 fps and wakes on a state change. See the [board measurements](../../benchmarks/ring-display.md).
+A quadrant map and the exclamation mask live in PSRAM. Two 16-line DMA buffers let one strip transfer while the other is drawn. The panel is cleared on boot, so each strip can omit corners outside the ring. This sends 85,120 RGB565 pixels per frame at 80 MHz SPI.
+
+USB logs report completed frames, elapsed milliseconds, maximum frame interval, average drawing time including transfer and average preparation time in microseconds. The two stages overlap. The `over` counter counts frame intervals more than 10% above target. See the [board measurements](../../benchmarks/ring-display.md).
 
 ## Preview
 

@@ -13,6 +13,7 @@ constexpr float tau = 6.28318530718f;
 constexpr int angles = 384, strands = 15, samples = 128, inner = half-samples;
 constexpr int paletteSize = 128, sectors = angles/4;
 constexpr float scale = 1.84f;
+constexpr int fps = 30, frameUs = 1000000/fps;
 constexpr int band = 16, cueWidth = 76, cueHeight = 208;
 static_assert(width % band == 0 && height % band == 0 && angles % 8 == 0,
               "panel strips and both profile ranges must be complete");
@@ -46,7 +47,9 @@ struct Motion {
     float awake=0, listen=0, think=0, emphasis=0, joy=0, care=0, direction=0;
     float happy=0, surprised=0, confused=0, error=0;
     float phase=0, time=0, age=0, smoothAudio=0, beat=0;
-    float voice[8]={};
+    // Retain the original 280 ms trail across frame rates.
+    static constexpr int history=(280*fps+500)/1000+1;
+    float voice[history]={};
     DisplayState previous = DisplayState::Idle;
     DisplayTone tone = DisplayTone::Neutral;
 
@@ -59,21 +62,25 @@ struct Motion {
         tone=next;
         time+=dt;
         if(time>=100) time-=100;
-        awake=blend(awake,state!=DisplayState::Idle,state==DisplayState::Idle?.24f:.36f);
-        listen=blend(listen,state==DisplayState::Listening,.24f);
-        think=blend(think,state==DisplayState::Thinking,.28f);
-        direction=blend(direction,state==DisplayState::Listening?float(side):0,.14f);
-        emphasis=blend(emphasis,tone==DisplayTone::Curious,.29f);
-        joy=blend(joy,tone==DisplayTone::Celebrate,speak?.36f:.14f);
-        care=blend(care,tone==DisplayTone::Gentle,speak?.25f:.09f);
-        happy=blend(happy,tone==DisplayTone::Happy,.24f);
-        surprised=blend(surprised,tone==DisplayTone::Surprised,.28f);
-        confused=blend(confused,tone==DisplayTone::Confused,.21f);
-        error=blend(error,state==DisplayState::Error,.35f);
-        for(int j=7;j;j--) voice[j]=voice[j-1];
+        // Original blend weights were tuned for 40 ms steps.
+        auto ease=[dt](float x,float target,float weight) {
+            return blend(x,target,1-std::pow(1-weight,dt*25));
+        };
+        awake=ease(awake,state!=DisplayState::Idle,state==DisplayState::Idle?.24f:.36f);
+        listen=ease(listen,state==DisplayState::Listening,.24f);
+        think=ease(think,state==DisplayState::Thinking,.28f);
+        direction=ease(direction,state==DisplayState::Listening?float(side):0,.14f);
+        emphasis=ease(emphasis,tone==DisplayTone::Curious,.29f);
+        joy=ease(joy,tone==DisplayTone::Celebrate,speak?.36f:.14f);
+        care=ease(care,tone==DisplayTone::Gentle,speak?.25f:.09f);
+        happy=ease(happy,tone==DisplayTone::Happy,.24f);
+        surprised=ease(surprised,tone==DisplayTone::Surprised,.28f);
+        confused=ease(confused,tone==DisplayTone::Confused,.21f);
+        error=ease(error,state==DisplayState::Error,.35f);
+        for(int j=history-1;j;j--) voice[j]=voice[j-1];
         float target=speak?level/9.f:0;
-        voice[0]=blend(voice[0],target,target>voice[0]?.70f:.32f);
-        smoothAudio=blend(smoothAudio,voice[0],.33f);
+        voice[0]=ease(voice[0],target,target>voice[0]?.70f:.32f);
+        smoothAudio=ease(smoothAudio,voice[0],.33f);
         phase+=dt*(.40f+awake*.52f+think*1.12f+voice[0]*.86f-care*.27f);
         // All rates used below repeat after 1000 cycles.
         if(phase>=1000) phase-=1000;
@@ -117,13 +124,15 @@ struct Geometry {
 // those profiles from two alternating DMA buffers. No framebuffer needed.
 class Renderer {
     static constexpr int kernelRadius=12, kernelWidth=kernelRadius*2+1;
-    uint8_t light[angles+1][samples];
-    uint16_t colors[sectors][paletteSize];
+    uint8_t light[(angles+1)*samples];
+    uint32_t colors[sectors][paletteSize];
     float sinus[1025];
-    uint8_t kernel[16][kernelWidth];
+    static constexpr int pairs=(kernelWidth+1)/2;
+    uint32_t kernel[32][pairs];
+    uint16_t compressed[1024];
     uint16_t halo[320];
     uint16_t fade[samples];
-    uint16_t tint[paletteSize],white[paletteSize];
+    struct Shade { uint16_t tint, white; } shades[paletteSize];
     uint8_t response[1024];
     int opacity=0, stride=0;
 
@@ -137,16 +146,18 @@ class Renderer {
     void palette(int idx,RGB c) {
         int r=int(clip(c.r)*31*256),g=int(clip(c.g)*63*256),b=int(clip(c.b)*31*256);
         for(int i=0;i<paletteSize;i++){
-            int t=tint[i],w=white[i];
-            colors[idx][i]=panelColor((r*t+31*w+32768)>>16,
-                                      (g*t+63*w+32768)>>16,
-                                      (b*t+31*w+32768)>>16);
+            int t=shades[i].tint,w=shades[i].white;
+            // Keep four fractional bits per channel until the pixel is drawn.
+            uint32_t red=std::min(31*16,(r*t+31*w+2048)>>12);
+            uint32_t green=std::min(63*16,(g*t+63*w+2048)>>12);
+            uint32_t blue=std::min(31*16,(b*t+31*w+2048)>>12);
+            colors[idx][i]=(red<<11) | (green<<22) | blue;
         }
     }
 
     void profile(int index,const Motion &m) {
         float t=m.phase,u=float(index)/angles;
-        float delay=(.5f+.5f*sine(3*u-t*.17f))*6.99f;
+        float delay=(.5f+.5f*sine(3*u-t*.17f))*(Motion::history-1.001f);
         int ix=int(delay);
         float energy=blend(m.voice[ix],m.voice[ix+1],delay-ix);
         float x=sine(u+.25f);
@@ -191,7 +202,10 @@ class Renderer {
 
         // Add short radial kernels at subpixel strand positions. The padding
         // admits a complete kernel even when its center is on the outer edge.
-        uint16_t row[samples+2*kernelRadius]={};
+        // Each 32-bit multiply accumulates two independent samples. Even
+        // all 15 strands on one pixel stay below the low half's carry bit.
+        static_assert(96*32*strands<65536,"kernel accumulation overflow");
+        uint32_t row[samples/2+kernelRadius]={};
         float bend=.34f+.57f*sine(2*u+.22f*t)+.34f*sine(5*u-.17f*t);
         for(int j=0;j<strands;j++){
             float w=float(j)/(strands-1),k=2*w-1;
@@ -199,36 +213,35 @@ class Renderer {
             float thread=k*bend+.49f*sine(4*u-.13f*t+.72f*w)+.22f*sine(7*u+.33f*t-.61f*w)
                         +.11f*sine(12*u-.27f*t+.85f*w);
             float d=center+spread*thread+(.6f+energy*1.2f)*sine(16*u+.43f*t+w);
-            if(d>69){
-                float ex=d-69;
-                d=69+17*ex/std::sqrt(289+ex*ex);
-            }
-            int position=int((d*scale-inner)*16+.5f);
+            int position=d>69 ? compressed[std::min(1023,int((d-69)*16+.5f))]
+                              : int((d*scale-inner)*16+.5f);
             if(position<0 || position>=samples*16) continue;
             float edge=j==0||j==strands-1?1.f:0;
             int weight=int(96*(.28f+.24f*z*z+.48f*edge)*(.88f+.12f*sine(9*u+.34f*t+1.4f*w)));
-            const uint8_t *weights=kernel[position&15];
-            uint16_t *dst=row+(position>>4);
-            for(int n=0;n<kernelWidth;n++) dst[n]+=weight*weights[n];
+            const uint32_t *weights=kernel[position&31];
+            uint32_t *dst=row+(position>>5);
+            for(int n=0;n<pairs;n++) dst[n]+=weight*weights[n];
         }
         int gain=int(brightness*256);
         int middle=int(center*scale+.5f)-inner;
         for(int i=0;i<samples;i++){
             int dist=std::min(319,std::abs(middle-i));
-            int sum=row[i+kernelRadius]+halo[dist];
+            int sum=int((row[(i+kernelRadius)/2]>>((i&1)*16))&65535)+halo[dist];
             int value=(((sum*gain)>>8)*fade[i]+8192)>>14;
-            light[index][i]=response[std::min(1023,value)];
+            light[index*samples+i]=response[std::min(1023,value)];
         }
     }
 
-    inline uint16_t pixel(int a, unsigned radius) const {
-        int index=a>>8,frac=a&255,dr=radius&255;
-        const uint8_t *row=&light[index][radius>>8];
+    inline uint16_t pixel(unsigned a, unsigned radius, uint32_t threshold) const {
+        unsigned index=a>>8;
+        int frac=a&255,dr=radius&255;
+        const uint8_t *row=light+index*samples+(radius>>8);
         int low=row[0]*(256-dr)+row[1]*dr;
-        const uint8_t *next=&light[index+1][radius>>8];
+        const uint8_t *next=row+samples;
         int high=next[0]*(256-dr)+next[1]*dr;
         int intensity=(low*(256-frac)+high*frac+32768)>>16;
-        return colors[index>>2][intensity];
+        uint32_t c=colors[index>>2][intensity]+threshold;
+        return __builtin_bswap16(uint16_t(((c>>4)&0xf81f)|((c>>21)&0x07e0)));
     }
 
     void punctuation(const Geometry &g,uint16_t *center,int y) const {
@@ -252,9 +265,22 @@ class Renderer {
 public:
     void init() {
         for(int i=0;i<=1024;i++) sinus[i]=std::sin(tau*i/1024.f);
-        for(int f=0;f<16;f++) for(int i=0;i<kernelWidth;i++){
-            float q=(i-kernelRadius-f/16.f)/scale;
-            kernel[f][i]=uint8_t(36*(.68f/(1+1.75f*q*q)+.18f/(1+.18f*q*q))+.5f);
+        for(int f=0;f<32;f++) for(int i=0;i<pairs;i++){
+            uint32_t pair=0;
+            for(int j=0;j<2;j++){
+                int n=2*i+j-(f>>4);
+                if(n<0 || n>=kernelWidth) continue;
+                float q=(n-kernelRadius-(f&15)/16.f)/scale;
+                uint32_t weight=uint32_t(36*(.68f/(1+1.75f*q*q)+.18f/(1+.18f*q*q))+.5f);
+                pair|=weight<<(j*16);
+            }
+            kernel[f][i]=pair;
+        }
+        // Compress the outer wave at the screen edge in sixteenths of a pixel.
+        for(int i=0;i<1024;i++){
+            float ex=i/16.f;
+            float d=69+17*ex/std::sqrt(289+ex*ex);
+            compressed[i]=uint16_t((d*scale-inner)*16+.5f);
         }
         for(int i=0;i<320;i++) halo[i]=uint16_t(637.f/(1+.0068f*i*i/(scale*scale))+.5f);
         for(int i=0;i<samples;i++){
@@ -270,28 +296,31 @@ public:
             float l=i/127.f;
             float a=std::sqrt(1.15f*1.15f+l/std::max(.0001f,1-l))-1.15f;
             float w=.62f*a*a/(2.8f+a*a);
-            tint[i]=uint16_t(256*(1-w)*l+.5f);
-            white[i]=uint16_t(65535*w*l+.5f);
+            shades[i].tint=uint16_t(256*(1-w)*l+.5f);
+            shades[i].white=uint16_t(65535*w*l+.5f);
         }
     }
 
-    // The two halves write disjoint rows of light and colors. Both must
-    // complete before closing the seam or sampling the first pixel.
-    void profiles(const Motion &m, int begin, int end) {
-        for(int i=begin;i<end;i++) profile(i,m);
-    }
-
-    void finish(const Motion &m) {
+    void prepare(const Motion &m) {
+        for(int i=0;i<angles;i++) profile(i,m);
         opacity=m.beat>.01f ? int(m.beat*65536/208+.5f) : 0;
         float zoom=.99f*m.beat+.07f*bump(m.age,.19f,.095f);
         stride=opacity ? int(256*1.06f/zoom+.5f) : 0;
-        std::memcpy(light[angles],light[0],samples);
+        std::memcpy(light+angles*samples,light,samples);
     }
 
-    void rows(const Geometry &geometry,uint16_t *out,int start,int count,int inset=0) const {
+    // A separate loop keeps strip coordinates in registers on the S3.
+    __attribute__((noinline)) void rows(const Geometry &geometry,uint16_t *out,int start,int count,int inset=0) const {
+        // Fixed screen-space thresholds soften RGB565 bands without temporal noise.
+        static constexpr uint32_t unit=(1u<<22)|(1u<<11)|1u;
+        static constexpr uint32_t dither[4][4]={
+            {0,8*unit,2*unit,10*unit},{12*unit,4*unit,14*unit,6*unit},
+            {3*unit,11*unit,unit,9*unit},{15*unit,7*unit,13*unit,5*unit}
+        };
         int extent=half-inset;
         for(int y=start;y<start+count;y++,out+=2*extent){
             const auto *map=geometry.map[y<half?half-y-1:y-half];
+            const auto *threshold=dither[y&3];
             int sign=y<half?-1:1;
             int origin=y<half?angles*256:0;
             for(int i=0;i<extent;i++){
@@ -301,8 +330,8 @@ public:
                     continue;
                 }
                 int a=sign*map[i].angle;
-                out[extent+i]=pixel(origin+a,r);
-                out[extent-1-i]=pixel(angles*128-a,r);
+                out[extent+i]=pixel(origin+a,r,threshold[i&3]);
+                out[extent-1-i]=pixel(angles*128-a,r,threshold[3-(i&3)]);
             }
             punctuation(geometry,out+extent,y-half);
         }
