@@ -20,10 +20,16 @@ from app.common import ServiceHTTP, env_bool, env_float, env_int, env_value, log
 LOCAL_LLM_PROVIDERS = {"ollama", "local"}
 ONLINE_LLM_PROVIDERS = {"online"}
 ONLINE_LLM_PROVIDER_OPENAI = "openai"
-SUPPORTED_ONLINE_LLM_PROVIDERS = {ONLINE_LLM_PROVIDER_OPENAI}
+ONLINE_LLM_PROVIDER_ANTHROPIC = "anthropic"
+SUPPORTED_ONLINE_LLM_PROVIDERS = {
+    ONLINE_LLM_PROVIDER_OPENAI,
+    ONLINE_LLM_PROVIDER_ANTHROPIC,
+}
 CHAT_COMPLETIONS_PATH = "/chat/completions"
 RESPONSES_PATH = "/responses"
+MESSAGES_PATH = "/messages"
 MODELS_PATH = "/models"
+ANTHROPIC_VERSION = "2023-06-01"
 
 
 def normalize_provider(value: str) -> str:
@@ -41,10 +47,13 @@ LLM_ONLINE_PROVIDER = normalize_provider(
 LLM_ONLINE_PROVIDER_DISPLAY = provider_display_name(LLM_ONLINE_PROVIDER)
 OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 OLLAMA_MODEL = env_value("OLLAMA_MODEL", allow_empty=True)
+OLLAMA_VLM_MODEL = env_value("OLLAMA_VLM_MODEL", allow_empty=True, default="")
 LLM_MODEL = env_value("LLM_MODEL", allow_empty=True)
+LLM_VLM_MODEL = env_value("LLM_VLM_MODEL", allow_empty=True, default="")
 LLM_REASONING_EFFORT = env_value("LLM_REASONING_EFFORT", allow_empty=True, default="")
 LLM_RESPONSES_DIALOGUE = env_bool("LLM_RESPONSES_DIALOGUE", False)
 LLM_ONLINE_TIMEOUT_SECONDS = env_float("LLM_ONLINE_TIMEOUT_SECONDS", 15)
+LLM_ONLINE_VLM_TIMEOUT_SECONDS = env_float("LLM_ONLINE_VLM_TIMEOUT_SECONDS", max(LLM_ONLINE_TIMEOUT_SECONDS, 30.0))
 LLM_BASE_URL = env_value("LLM_BASE_URL", allow_empty=True).rstrip("/")
 LLM_TEMPERATURE = env_float("LLM_TEMPERATURE")
 LLM_TOP_P = env_float("LLM_TOP_P")
@@ -69,9 +78,16 @@ SYSTEM_PROMPT = os.getenv("LLM_SYSTEM_PROMPT", "").strip()
 HTTP = ServiceHTTP()
 
 
+class Turn(BaseModel):
+    question: str = Field(max_length=180)
+    answer: str = Field(max_length=400)
+
+
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=2000)
     system_prompt: str | None = None
+    images: list[str] = Field(default_factory=list, max_length=4)
+    history: list[Turn] = Field(default_factory=list, max_length=8)
 
 
 class IntentRequest(BaseModel):
@@ -155,18 +171,84 @@ ONLINE_REACHABILITY = LLMReachability(online=False, status="not_checked")
 ONLINE_REACHABILITY_TASK: asyncio.Task[None] | None = None
 
 
-def chat_messages(message: str, system_prompt: str | None = None) -> list[dict[str, str]]:
-    messages: list[dict[str, str]] = []
+def anthropic_image_block(image: str) -> dict[str, Any]:
+    if image.startswith("data:"):
+        header, separator, data = image.partition(",")
+        if separator and data:
+            media_type = header[5:].split(";", 1)[0] or "image/jpeg"
+            return {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}}
+    return {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": image}}
+
+
+def anthropic_messages(
+    message: str,
+    *,
+    images: list[str] | None = None,
+    history: list[dict[str, str]] | None = None,
+) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = [
+        {"role": turn["role"], "content": turn["content"]}
+        for turn in (history or [])
+        if turn.get("role") in {"user", "assistant"} and isinstance(turn.get("content"), str)
+    ]
+    clean_images = [img.strip() for img in (images or []) if isinstance(img, str) and img.strip()]
+    if clean_images:
+        content: list[dict[str, Any]] = [{"type": "text", "text": message}]
+        content.extend(anthropic_image_block(img) for img in clean_images)
+        messages.append({"role": "user", "content": content})
+    else:
+        messages.append({"role": "user", "content": message})
+    return messages
+
+
+def anthropic_system_prompt(system_prompt: str | None, schema: dict[str, Any] | None) -> str:
+    prompt = (system_prompt or SYSTEM_PROMPT).strip()
+    if schema:
+        schema_text = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+        instruction = (
+            "只返回一个符合以下 JSON Schema 的 JSON 对象，不要输出 Markdown 代码块或任何额外文字：\n"
+            + schema_text
+        )
+        prompt = f"{prompt}\n\n{instruction}" if prompt else instruction
+    return prompt
+
+
+def chat_messages(
+    message: str,
+    system_prompt: str | None = None,
+    *,
+    images: list[str] | None = None,
+    history: list[dict[str, str]] | None = None,
+    format_style: str = "ollama",
+) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
     prompt = (system_prompt or SYSTEM_PROMPT).strip()
     if prompt:
         messages.append({"role": "system", "content": prompt})
-    messages.append({"role": "user", "content": message})
+    if history:
+        messages.extend(history)
+    clean_images = [img.strip() for img in (images or []) if isinstance(img, str) and img.strip()]
+    if clean_images and format_style == "openai":
+        content: list[dict[str, Any]] = [{"type": "text", "text": message}]
+        for img in clean_images:
+            url = img if img.startswith("data:") else f"data:image/jpeg;base64,{img}"
+            content.append({"type": "image_url", "image_url": {"url": url}})
+        messages.append({"role": "user", "content": content})
+    elif clean_images:
+        raw_images = [img.split(",", 1)[1] if img.startswith("data:") and "," in img else img for img in clean_images]
+        messages.append({"role": "user", "content": message, "images": raw_images})
+    else:
+        messages.append({"role": "user", "content": message})
     return messages
+
+
+def provider_is_anthropic() -> bool:
+    return LLM_ONLINE_PROVIDER == ONLINE_LLM_PROVIDER_ANTHROPIC
 
 
 def online_base_url() -> str:
     base_url = LLM_BASE_URL
-    for suffix in (CHAT_COMPLETIONS_PATH, RESPONSES_PATH):
+    for suffix in (CHAT_COMPLETIONS_PATH, RESPONSES_PATH, MESSAGES_PATH):
         if base_url.endswith(suffix):
             base_url = base_url[: -len(suffix)]
             break
@@ -174,6 +256,13 @@ def online_base_url() -> str:
 
 
 def online_completion_url() -> str:
+    if provider_is_anthropic():
+        if LLM_BASE_URL.endswith(MESSAGES_PATH):
+            return LLM_BASE_URL
+        base_url = online_base_url()
+        if not urlsplit(base_url).path.strip("/"):
+            return f"{base_url}/v1{MESSAGES_PATH}"
+        return f"{base_url}{MESSAGES_PATH}"
     if LLM_BASE_URL.endswith((CHAT_COMPLETIONS_PATH, RESPONSES_PATH)):
         return LLM_BASE_URL
     return f"{online_base_url()}{CHAT_COMPLETIONS_PATH}"
@@ -186,7 +275,11 @@ def online_api_key() -> str:
 def online_headers() -> dict[str, str]:
     headers = {"Content-Type": "application/json"}
     api_key = online_api_key()
-    if api_key:
+    if provider_is_anthropic():
+        headers["anthropic-version"] = ANTHROPIC_VERSION
+        if api_key:
+            headers["x-api-key"] = api_key
+    elif api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     return headers
 
@@ -201,7 +294,7 @@ def provider_is_online() -> bool:
 
 def require_online_config() -> str:
     if LLM_ONLINE_PROVIDER not in SUPPORTED_ONLINE_LLM_PROVIDERS:
-        raise LLMConfigError("在线大模型只支持 LLM_ONLINE_PROVIDER=openai。")
+        raise LLMConfigError("在线大模型只支持 LLM_ONLINE_PROVIDER=openai 或 anthropic。")
     if not LLM_MODEL:
         raise LLMConfigError("在线大模型未配置 LLM_MODEL。")
     base_url = online_base_url()
@@ -210,10 +303,16 @@ def require_online_config() -> str:
     return base_url
 
 
-def require_local_model() -> str:
+def require_local_model(*, has_images: bool = False) -> str:
+    if has_images and OLLAMA_VLM_MODEL:
+        return OLLAMA_VLM_MODEL
     if not OLLAMA_MODEL:
         raise LLMConfigError("本地大模型未配置 OLLAMA_MODEL。")
     return OLLAMA_MODEL
+
+
+def online_model(*, has_images: bool = False) -> str:
+    return (LLM_VLM_MODEL or LLM_MODEL) if has_images else LLM_MODEL
 
 
 def intent_model() -> str:
@@ -221,7 +320,11 @@ def intent_model() -> str:
 
 
 def online_uses_responses_api() -> bool:
-    return LLM_BASE_URL.endswith(RESPONSES_PATH)
+    return not provider_is_anthropic() and LLM_BASE_URL.endswith(RESPONSES_PATH)
+
+
+def online_supports_structured_dialogue() -> bool:
+    return online_uses_responses_api() or provider_is_anthropic()
 
 
 def text_parts(items: list[Any]) -> list[str]:
@@ -244,6 +347,18 @@ def extract_online_answer(data: dict[str, Any]) -> str:
         if isinstance(content, list):
             return "\n".join(text_parts(content))
         return str(content)
+
+    anthropic_content = data.get("content")
+    if isinstance(anthropic_content, list):
+        text = "\n".join(
+            block["text"]
+            for block in anthropic_content
+            if isinstance(block, dict)
+            and block.get("type", "text") == "text"
+            and isinstance(block.get("text"), str)
+        )
+        if text:
+            return text
 
     output_text = data.get("output_text")
     if isinstance(output_text, str):
@@ -293,7 +408,8 @@ def response_json(response: httpx.Response) -> dict[str, Any]:
                 break
         if data is None:
             raise LLMResponseError("Incomplete response stream")
-    if not isinstance(data, dict) or data.get("error") or data.get("status") in {"failed", "incomplete"}:
+    if (not isinstance(data, dict) or data.get("error") or data.get("type") == "error"
+            or data.get("status") in {"failed", "incomplete"}):
         raise LLMResponseError("Invalid response")
     return data
 
@@ -315,10 +431,12 @@ async def call_ollama_with_options(
     num_ctx: int,
     timeout_seconds: float,
     response_format: dict[str, Any] | None = None,
+    images: list[str] | None = None,
+    history: list[dict[str, str]] | None = None,
 ) -> str:
     payload = {
         "model": model,
-        "messages": chat_messages(message, system_prompt),
+        "messages": chat_messages(message, system_prompt, images=images, history=history, format_style="ollama"),
         "stream": False,
         "think": False,
         "options": {
@@ -342,7 +460,14 @@ async def call_ollama_with_options(
     return strip_thinking(str(answer))
 
 
-async def call_ollama(message: str, model: str, system_prompt: str | None = None) -> str:
+async def call_ollama(
+    message: str,
+    model: str,
+    system_prompt: str | None = None,
+    *,
+    images: list[str] | None = None,
+    history: list[dict[str, str]] | None = None,
+) -> str:
     return await call_ollama_with_options(
         message,
         model,
@@ -352,6 +477,8 @@ async def call_ollama(message: str, model: str, system_prompt: str | None = None
         max_tokens=LLM_MAX_TOKENS,
         num_ctx=OLLAMA_NUM_CTX,
         timeout_seconds=LLM_TIMEOUT_SECONDS,
+        images=images,
+        history=history,
     )
 
 
@@ -374,13 +501,35 @@ async def call_intent_classifier(message: str, system_prompt: str) -> tuple[str,
 async def call_online_llm(
     message: str, system_prompt: str | None = None, *,
     history: list[dict[str, str]] | None = None, schema: dict[str, Any] | None = None,
+    images: list[str] | None = None,
 ) -> str:
     require_online_config()
-    if online_uses_responses_api():
-        turns = list(history or [])
-        turns.append({"role": "user", "content": message})
+    clean_images = [img.strip() for img in (images or []) if isinstance(img, str) and img.strip()]
+    selected_model = online_model(has_images=bool(clean_images))
+    if provider_is_anthropic():
         payload: dict[str, Any] = {
-            "model": LLM_MODEL, "input": turns, "stream": True, "store": False,
+            "model": selected_model,
+            "max_tokens": LLM_MAX_TOKENS,
+            "messages": anthropic_messages(message, images=clean_images, history=history),
+            "temperature": LLM_TEMPERATURE,
+            "top_p": LLM_TOP_P,
+            "stream": False,
+        }
+        prompt = anthropic_system_prompt(system_prompt, schema)
+        if prompt:
+            payload["system"] = prompt
+    elif online_uses_responses_api():
+        turns: list[dict[str, Any]] = list(history or [])
+        if clean_images:
+            user_content: Any = [{"type": "input_text", "text": message}]
+            for img in clean_images:
+                url = img if img.startswith("data:") else f"data:image/jpeg;base64,{img}"
+                user_content.append({"type": "input_image", "image_url": url})
+            turns.append({"role": "user", "content": user_content})
+        else:
+            turns.append({"role": "user", "content": message})
+        payload = {
+            "model": selected_model, "input": turns, "stream": True, "store": False,
         }
         if LLM_REASONING_EFFORT:
             payload["reasoning"] = {"effort": LLM_REASONING_EFFORT}
@@ -395,16 +544,18 @@ async def call_online_llm(
             payload["max_output_tokens"] = LLM_MAX_TOKENS
     else:
         payload = {
-            "model": LLM_MODEL, "messages": chat_messages(message, system_prompt),
+            "model": selected_model,
+            "messages": chat_messages(message, system_prompt, images=clean_images, history=history, format_style="openai"),
             "stream": False, "temperature": LLM_TEMPERATURE, "top_p": LLM_TOP_P,
         }
         if LLM_MAX_TOKENS_FIELD:
             payload[LLM_MAX_TOKENS_FIELD] = LLM_MAX_TOKENS
-    timeout = httpx.Timeout(connect=LLM_CONNECT_TIMEOUT_SECONDS, read=LLM_ONLINE_TIMEOUT_SECONDS,
-                            write=10.0, pool=5.0)
+    read_timeout = LLM_ONLINE_VLM_TIMEOUT_SECONDS if clean_images else LLM_ONLINE_TIMEOUT_SECONDS
+    timeout = httpx.Timeout(connect=LLM_CONNECT_TIMEOUT_SECONDS, read=read_timeout,
+                            write=15.0 if clean_images else 10.0, pool=5.0)
     response = await asyncio.wait_for(
         HTTP.request("POST", online_completion_url(), headers=online_headers(), json=payload, timeout=timeout),
-        timeout=LLM_ONLINE_TIMEOUT_SECONDS,
+        timeout=read_timeout,
     )
     response.raise_for_status()
     try:
@@ -437,30 +588,53 @@ async def call_local_result(
     system_prompt: str | None = None,
     fallback: bool = False,
     online_status: str | None = None,
+    images: list[str] | None = None,
+    history: list[dict[str, str]] | None = None,
 ) -> LLMResult:
-    model = require_local_model()
-    answer = await call_ollama(message, model, system_prompt)
+    model = require_local_model(has_images=bool(images))
+    answer = await call_ollama(message, model, system_prompt, images=images, history=history)
     return LLMResult(answer=answer, route="local", model=model, fallback=fallback, online_status=online_status)
 
 
-async def call_online_result(message: str, system_prompt: str | None = None) -> LLMResult:
-    answer = await call_online_llm(message, system_prompt)
-    return LLMResult(answer=answer, route="online", model=LLM_MODEL, online_status="ok")
+async def call_online_result(
+    message: str,
+    system_prompt: str | None = None,
+    *,
+    images: list[str] | None = None,
+    history: list[dict[str, str]] | None = None,
+) -> LLMResult:
+    answer = await call_online_llm(message, system_prompt, images=images, history=history)
+    return LLMResult(
+        answer=answer,
+        route="online",
+        model=online_model(has_images=bool(images)),
+        online_status="ok",
+    )
 
 
 async def call_llm(
     message: str,
     system_prompt: str | None = None,
+    *,
+    images: list[str] | None = None,
+    history: list[dict[str, str]] | None = None,
 ) -> LLMResult:
     if provider_is_local():
-        return await call_local_result(message, system_prompt=system_prompt)
+        return await call_local_result(message, system_prompt=system_prompt, images=images, history=history)
     if provider_is_online():
         try:
-            return await call_online_result(message, system_prompt)
+            return await call_online_result(message, system_prompt, images=images, history=history)
         except ONLINE_FAILURES as exc:
             status = fallback_status(exc)
             log(f"online LLM unavailable ({status}), using local model", level="warning")
-            return await call_local_result(message, system_prompt=system_prompt, fallback=True, online_status=status)
+            return await call_local_result(
+                message,
+                system_prompt=system_prompt,
+                fallback=True,
+                online_status=status,
+                images=images,
+                history=history,
+            )
     raise LLMConfigError("未配置 LLM_ENGINE。")
 
 
@@ -580,10 +754,20 @@ async def health() -> HealthResponse:
 @app.post("/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest) -> ChatResponse:
     started_at = time.perf_counter()
+    history = [
+        entry
+        for turn in request.history
+        for entry in (
+            {"role": "user", "content": turn.question},
+            {"role": "assistant", "content": turn.answer},
+        )
+    ] or None
     try:
         result = await call_llm(
             request.message.strip(),
             request.system_prompt,
+            images=request.images or None,
+            history=history,
         )
     except LLMConfigError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -606,27 +790,35 @@ async def chat(request: ChatRequest) -> ChatResponse:
     )
 
 
-class Turn(BaseModel):
-    question: str = Field(max_length=180)
-    answer: str = Field(max_length=400)
-
-
 class DialogueRequest(IntentRequest):
     history: list[Turn] = Field(default_factory=list, max_length=8)
     choices: list[str] = Field(max_length=128)
+    vision_enabled: bool = False
+
+
+def strip_json_fence(text: str) -> str:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z]*\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
 
 
 @app.post("/dialogue", response_model=IntentResponse)
 async def dialogue(request: DialogueRequest) -> IntentResponse:
-    online = provider_is_online() and LLM_RESPONSES_DIALOGUE and online_uses_responses_api()
+    online = provider_is_online() and LLM_RESPONSES_DIALOGUE and online_supports_structured_dialogue()
     if not provider_is_local() and not online:
         raise HTTPException(status_code=409, detail="Structured dialogue disabled")
     started = time.perf_counter()
     model = require_local_model()
+    route_enum = ["chat", "direction", "session_end", "blocked"]
+    if request.vision_enabled:
+        route_enum.append("vision")
+    route_enum.extend(request.choices)
     schema = {
         "type": "object",
         "properties": {
-            "route": {"type": "string", "enum": ["chat", "direction", "session_end", "blocked", *request.choices]},
+            "route": {"type": "string", "enum": route_enum},
             "tone": {"type": "string", "enum": ["neutral", "happy", "curious", "gentle", "surprised", "confused", "celebrate"]},
             "answer": {"type": "string"},
         },
@@ -640,7 +832,9 @@ async def dialogue(request: DialogueRequest) -> IntentResponse:
             {"role": "assistant", "content": turn.answer},
         )]
         try:
-            content = await call_online_llm(request.message, request.system_prompt, history=history, schema=schema)
+            content = strip_json_fence(
+                await call_online_llm(request.message, request.system_prompt, history=history, schema=schema)
+            )
             try:
                 data = json.loads(content)
             except ValueError:

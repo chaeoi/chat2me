@@ -154,6 +154,23 @@ socket 文件路径仍由 `runtime.env` 中的 `MOTION_SOCKET` 指定，代码�
 
 `expression` 从 Core 经 Speech 和 Relay 送到屏幕。方向更新保留表情。动作只由本轮整句规则触发，模型无法指定动作。
 
+### 机器人视觉与多模态问答（VQA）
+
+与 `motion` 相同，视觉感知由独立的宿主机 ROS 2 桥接服务 `chat2me-vision`（配套 Intel 官方 `ros-humble-realsense2-camera` 驱动）提供，通过 Unix Socket 暴露 `/health` 和 `/snapshot`：
+
+```env
+VISION_ENABLED=1
+VISION_SOCKET=/opt/chat2me/vision/vision.sock
+VISION_CONNECT_TIMEOUT_SECONDS=0.5
+VISION_READ_TIMEOUT_SECONDS=2.0
+VISION_SNAPSHOT_MAX_WIDTH=640
+VISION_SNAPSHOT_QUALITY=80
+LLM_VLM_MODEL=
+OLLAMA_VLM_MODEL=qwen2.5vl:7b
+```
+
+Compose 为 `chat2me-core` 固定挂载 `/opt/chat2me/vision`。开启 `VISION_ENABLED=1` 后，遇到“看看我手里拿的是什么”“你前面有什么”“帮我看看这上面写着什么”等视觉问题时，Core 经 `vision.sock` 抓取最新对齐画面和中心测距，连同对话上下文送到 `chat2me-llm`；在线优先使用 `LLM_VLM_MODEL`（留空则复用 `LLM_MODEL`），失败时自动回落至本地 Ollama 的 `OLLAMA_VLM_MODEL`。关闭 `VISION_ENABLED=0` 或未启动相机时，不影响原有纯语音链路。
+
 ### LLM 路由
 
 `chat2me-llm` 支持两种模式：
