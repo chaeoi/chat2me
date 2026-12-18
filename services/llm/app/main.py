@@ -52,6 +52,7 @@ LLM_MODEL = env_value("LLM_MODEL", allow_empty=True)
 LLM_VLM_MODEL = env_value("LLM_VLM_MODEL", allow_empty=True, default="")
 LLM_REASONING_EFFORT = env_value("LLM_REASONING_EFFORT", allow_empty=True, default="")
 LLM_RESPONSES_DIALOGUE = env_bool("LLM_RESPONSES_DIALOGUE", False)
+LLM_ONLINE_WEB_SEARCH = env_bool("LLM_ONLINE_WEB_SEARCH", False)
 LLM_ONLINE_TIMEOUT_SECONDS = env_float("LLM_ONLINE_TIMEOUT_SECONDS", 15)
 LLM_ONLINE_VLM_TIMEOUT_SECONDS = env_float("LLM_ONLINE_VLM_TIMEOUT_SECONDS", max(LLM_ONLINE_TIMEOUT_SECONDS, 30.0))
 LLM_BASE_URL = env_value("LLM_BASE_URL", allow_empty=True).rstrip("/")
@@ -329,6 +330,10 @@ def online_supports_structured_dialogue() -> bool:
     return online_uses_responses_api() or provider_is_anthropic()
 
 
+def online_supports_web_search() -> bool:
+    return online_uses_responses_api() or provider_is_anthropic()
+
+
 def text_parts(items: list[Any]) -> list[str]:
     parts: list[str] = []
     for item in items:
@@ -520,6 +525,8 @@ async def call_online_llm(
             "temperature": LLM_TEMPERATURE,
             "stream": False,
         }
+        if LLM_ONLINE_WEB_SEARCH:
+            payload["tools"] = [{"type": "web_search_20250305", "name": "web_search", "max_uses": 3}]
         prompt = anthropic_system_prompt(system_prompt, schema)
         if prompt:
             payload["system"] = prompt
@@ -536,6 +543,8 @@ async def call_online_llm(
         payload = {
             "model": selected_model, "input": turns, "stream": True, "store": False,
         }
+        if LLM_ONLINE_WEB_SEARCH:
+            payload["tools"] = [{"type": "web_search"}]
         if LLM_REASONING_EFFORT:
             payload["reasoning"] = {"effort": LLM_REASONING_EFFORT}
         prompt = (system_prompt or SYSTEM_PROMPT).strip()
@@ -555,7 +564,8 @@ async def call_online_llm(
         }
         if LLM_MAX_TOKENS_FIELD:
             payload[LLM_MAX_TOKENS_FIELD] = LLM_MAX_TOKENS
-    read_timeout = LLM_ONLINE_VLM_TIMEOUT_SECONDS if clean_images else LLM_ONLINE_TIMEOUT_SECONDS
+    base_timeout = LLM_ONLINE_VLM_TIMEOUT_SECONDS if clean_images else LLM_ONLINE_TIMEOUT_SECONDS
+    read_timeout = max(base_timeout, 25.0) if (LLM_ONLINE_WEB_SEARCH and online_supports_web_search()) else base_timeout
     timeout = httpx.Timeout(connect=LLM_CONNECT_TIMEOUT_SECONDS, read=read_timeout,
                             write=15.0 if clean_images else 10.0, pool=5.0)
     response = await asyncio.wait_for(

@@ -134,3 +134,36 @@ def test_history_is_per_session_and_bounded(voice, monkeypatch):
     assert received[-1][0]["question"] == "1"
     voice.handle_conversation_turn(None, "new", None, display, {})
     assert received[-1] == []
+
+
+def test_online_web_search_attaches_tool_and_strips_urls(online, core, monkeypatch):
+    seen = {}
+    reply = json.dumps(dict(
+        answer="合肥今天阴冷有小雨，气温约零下2度到2度（[天气网](https://weather.example/hefei)）。",
+        tone="neutral",
+        route="chat",
+    ), ensure_ascii=False)
+
+    async def request(method, url, **kwargs):
+        seen["payload"] = kwargs["json"]
+        return events(
+            {"type": "response.completed", "response": {"output": [
+                {"type": "web_search_call", "status": "completed"},
+                {"type": "message", "content": [{"text": reply}]},
+            ]}}
+        )
+
+    monkeypatch.setattr(online, "LLM_ONLINE_WEB_SEARCH", True)
+    monkeypatch.setattr(online.HTTP, "request", request)
+    result = run(online.dialogue(request_data(online)))
+    assert result.route == "online"
+    assert seen["payload"]["tools"] == [{"type": "web_search"}]
+
+    monkeypatch.setattr(core, "ONLINE_ENGINE", True)
+    monkeypatch.setattr(core, "ONLINE_WEB_SEARCH", True)
+    assert "联网搜索" in core.build_chat_prompt()
+    net = run(core.chat(core.ChatRequest(message="能联网吗"), BackgroundTasks()))
+    assert net.route == "fixed_qa"
+    assert "在线搜索" in net.answer
+    cleaned = core.clean_spoken_answer("今天多云 [来源](https://example.com/a) https://example.com/b")
+    assert "https://" not in cleaned and "来源" in cleaned

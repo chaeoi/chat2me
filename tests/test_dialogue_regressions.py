@@ -132,7 +132,14 @@ def test_repeat_refers_only_to_last_safe_reply(core, message):
     assert result.action is None and not tasks.tasks
 
 
-@pytest.mark.parametrize("message", ["好，你滚吧。", "那你滚吧。", "行了，没你事了。"])
+@pytest.mark.parametrize("message", [
+    "好，你滚吧。",
+    "那你滚吧。",
+    "行了，没你事了。",
+    "我不想和你说话了，你滚吧。",
+    "我说你退一下吧。",
+    "别聊了，退下吧。",
+])
 def test_model_can_end_session_for_direct_colloquial_dismissal(core, monkeypatch, message):
     model_result(core, monkeypatch, "session_end")
     response = run(core.chat(core.ChatRequest(message=message), BackgroundTasks()))
@@ -348,3 +355,54 @@ def test_asr_echo_tail_during_calibration_does_not_end_turn_before_user_speaks(c
         FakeAudio(), None, FakeRecognizer(), play_ready_beep=False, voice_activity_probe=fake_probe
     )
     assert result == "你好呀"
+
+
+def test_asr_ambient_room_noise_after_vad_stops_does_not_stall_until_10s_timeout(core, monkeypatch):
+    import numpy as np
+    from test_motion_integration import ROOT, load_module
+
+    voice = load_module("test_asr_vad_endpoint_voice", ROOT / "runtime/shared/voice.py")
+    frames = int(voice.CHUNK_SECONDS * voice.SAMPLE_RATE)
+
+    # User speaks immediately during calibration (rms=0.11, VAD=True) for 1.0s,
+    # then stops speaking while ambient office noise stays at rms=0.020 (VAD=False) for 12s.
+    speech_chunk = np.full((frames, voice.INPUT_CHANNELS), 0.11, dtype=np.float32)
+    ambient_chunk = np.full((frames, voice.INPUT_CHANNELS), 0.020, dtype=np.float32)
+    timeline = [(speech_chunk, True)] * 10 + [(ambient_chunk, False)] * 120
+    cursor = {"idx": 0, "now": 0.0}
+
+    class FakeAudio:
+        def read(self, n):
+            i = min(cursor["idx"], len(timeline) - 1)
+            cursor["idx"] += 1
+            cursor["now"] += voice.CHUNK_SECONDS
+            return timeline[i][0], False
+
+    def fake_probe():
+        i = max(0, min(cursor["idx"] - 1, len(timeline) - 1))
+        active = timeline[i][1]
+        return {"voice_activity": active, "speech_detected": active}
+
+    class FakeRecognizer:
+        def create_stream(self):
+            return {"done": False}
+
+        def accept_waveform(self, stream, rate, samples):
+            pass
+
+        def decode_ready(self, stream):
+            return "我说你退一下吧。" if stream["done"] else ""
+
+        def input_finished(self, stream):
+            stream["done"] = True
+
+        def is_endpoint(self, stream):
+            return False
+
+    monkeypatch.setattr(voice.time, "monotonic", lambda: cursor["now"])
+    result = voice.listen_command(
+        FakeAudio(), None, FakeRecognizer(), play_ready_beep=False, voice_activity_probe=fake_probe
+    )
+    assert result == "我说你退一下吧。"
+    # Must stop promptly (~2.2s), never stall until COMMAND_TIMEOUT_SECONDS (10s).
+    assert cursor["now"] < 3.5

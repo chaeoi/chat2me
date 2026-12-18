@@ -1058,11 +1058,15 @@ def read_voice_activity_state(
     }
 
 
+_LAST_QUIET_FLOOR: float | None = None
+
+
 def calibrate_asr_noise(
     audio: Any,
     frames: int,
     voice_activity_probe: Callable[[], VoiceActivityState | bool | None] | None = None,
 ) -> tuple[float, list[tuple[np.ndarray, float, bool, bool]]]:
+    global _LAST_QUIET_FLOOR
     chunks: list[tuple[np.ndarray, float, bool, bool]] = []
     if not ASR_NOISE_GATE_ENABLED or ASR_NOISE_CALIBRATION_SECONDS <= 0:
         return SPEECH_RMS_THRESHOLD, chunks
@@ -1089,15 +1093,23 @@ def calibrate_asr_noise(
     ]
     if quiet_rms:
         noise_floor = min(max_floor, float(np.percentile(quiet_rms, percentile)))
+        _LAST_QUIET_FLOOR = noise_floor
         threshold = max(SPEECH_RMS_THRESHOLD, noise_floor * (1.0 + ASR_NOISE_GATE_RATIO) + ASR_NOISE_GATE_OFFSET)
         log(f"asr noise gate: floor={noise_floor:.4f} threshold={threshold:.4f}")
         return threshold, chunks
 
     raw_floor = float(np.percentile([rms for _, rms, _, _ in chunks], percentile))
-    threshold = max(SPEECH_RMS_THRESHOLD, SPEECH_RMS_THRESHOLD * (1.0 + ASR_NOISE_GATE_RATIO) + ASR_NOISE_GATE_OFFSET)
+    any_speech_flag = any(vad_active or speech_detected for _, _, vad_active, speech_detected in chunks)
+    if not any_speech_flag:
+        fallback_floor = max_floor
+    elif _LAST_QUIET_FLOOR is not None:
+        fallback_floor = min(max_floor, max(SPEECH_RMS_THRESHOLD, _LAST_QUIET_FLOOR))
+    else:
+        fallback_floor = min(max_floor, max(SPEECH_RMS_THRESHOLD, raw_floor * 0.4))
+    threshold = max(SPEECH_RMS_THRESHOLD, fallback_floor * (1.0 + ASR_NOISE_GATE_RATIO) + ASR_NOISE_GATE_OFFSET)
     log(
         f"asr noise gate: speech/loud calibration ignored (raw_floor={raw_floor:.4f}); "
-        f"using baseline threshold={threshold:.4f}"
+        f"using fallback floor={fallback_floor:.4f} threshold={threshold:.4f}"
     )
     return threshold, chunks
 
@@ -1118,6 +1130,7 @@ def listen_command(
     vad_active_chunks = 0
     speech_detected_chunks = 0
     last_active_elapsed: float | None = None
+    last_vad_active_elapsed: float | None = None
     hangover_remaining = 0
     preroll_chunks = max(1, int(max(ASR_PREROLL_SECONDS, CHUNK_SECONDS) / CHUNK_SECONDS))
     pre_roll: deque[tuple[np.ndarray, float]] = deque(maxlen=preroll_chunks)
@@ -1133,6 +1146,7 @@ def listen_command(
     )
     use_vad_for_calibration = RESPEAKER_VAD_GATE_ENABLED and voice_activity_probe is not None
     calibration_active = False
+    calibration_vad_active = False
     for samples, rms, vad_active, speech_detected in calibration_chunks:
         max_rms = max(max_rms, rms)
         rms_active = rms >= gate_threshold
@@ -1142,12 +1156,16 @@ def listen_command(
             vad_active_chunks += 1
         if speech_detected:
             speech_detected_chunks += 1
+        if vad_active or speech_detected:
+            calibration_vad_active = True
         if (vad_active or speech_detected) if use_vad_for_calibration else rms_active:
             calibration_active = True
         pre_roll.append((samples, rms))
     if ASR_NOISE_GATE_ENABLED and pre_roll and calibration_active:
         speech_started = True
         last_active_elapsed = time.monotonic() - started
+        if calibration_vad_active:
+            last_vad_active_elapsed = last_active_elapsed
         hangover_remaining = max(0, ASR_NOISE_GATE_HANGOVER_CHUNKS)
         for samples, _ in pre_roll:
             last_text = feed_asr(recognizer, stream, samples, last_text)
@@ -1196,6 +1214,8 @@ def listen_command(
         elapsed = time.monotonic() - started
         if active:
             last_active_elapsed = elapsed
+        if vad_active or speech_detected:
+            last_vad_active_elapsed = elapsed
 
         if not speech_started and not last_text and elapsed >= COMMAND_LEADING_SILENCE_SECONDS:
             break
@@ -1210,6 +1230,15 @@ def listen_command(
             if speech_detected_chunks <= 5 or rms_active_chunks * CHUNK_SECONDS < last_active_elapsed * 0.62:
                 pause = max(pause, env_float("COMMAND_HESITATION_SECONDS", 1.15))
             if trailing >= pause:
+                break
+            # When hardware VAD has confirmed speech and then stayed inactive continuously,
+            # do not let ambient room RMS above the gate stall until the 10s timeout.
+            if (
+                use_vad_for_calibration
+                and speech_detected_chunks > 0
+                and last_vad_active_elapsed is not None
+                and (elapsed - last_vad_active_elapsed) >= max(pause, 1.2)
+            ):
                 break
 
         if recognizer.is_endpoint(stream) and (speech_started or last_text):
