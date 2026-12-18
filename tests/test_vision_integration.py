@@ -53,8 +53,22 @@ def mock_vision(core_mod, monkeypatch, handler=vision_ok_handler):
     "帮我看看这上面写着什么",
     "你现在看到了什么",
     "我今天穿得怎么样",
+    "你看看我现在离你大概有多远。",
+    "你看看你面前的电脑离你有多远。",
+    "我离你有多远？",
+    "我现在离你有多远？",
+    "这瓶水离你多远？",
+    "看你面前的这位男士帅不帅？",
+    "那你面前的人帅不帅",
+    "看他是谁？",
+    "看看我是谁。",
+    "你看看我现在是高兴还是不高。",
+    "你现在前面的矿泉水是什么牌子的？",
+    "你看看我的衣服是什么牌子的。",
+    "就你看现在看见的这个。",
     "What am I holding?",
     "What do you see?",
+    "How far am I?",
 ])
 def test_explicit_vision_phrases_match(core, text):
     assert core.is_explicit_vision_request(text) is True
@@ -68,9 +82,70 @@ def test_explicit_vision_phrases_match(core, text):
     "点头",
     "今天天气怎么样",
     "介绍一下江淮实验室",
+    "你怎么看待人形机器人？",
+    "我马上要下班了，你猜猜我高不高兴？",
+    "你的摄像头不是有深度信息吗？",
+    "我在你前面还是后面",
+    "你看看我说的对不对",
+    "北京离你有多远？",
+    "上海离合肥有多远？",
+    "火车站离你多少公里？",
 ])
 def test_negations_actions_and_plain_chat_do_not_match_vision(core, text):
     assert core.is_explicit_vision_request(text) is False
+
+
+def test_chat_prompt_advertises_depth_camera_only_when_vision_enabled(core, monkeypatch):
+    monkeypatch.setattr(core, "VISION_ENABLED", False)
+    assert "深度摄像头" not in core.build_chat_prompt()
+    assert "摄像头实拍" not in core.online_dialogue_prompt()
+    monkeypatch.setattr(core, "VISION_ENABLED", True)
+    prompt = core.build_chat_prompt()
+    assert "深度摄像头" in prompt
+    assert "深度距离" in prompt
+    online_prompt = core.online_dialogue_prompt()
+    assert "摄像头实拍" in online_prompt
+    snap = core.VisionSnapshot(image_base64=SAMPLE_JPEG_B64, center_distance_m=1.2)
+    vision_prompt = core.build_vision_prompt(snap)
+    assert "切勿把正中心距离套到它身上" in vision_prompt
+
+
+def test_vision_turns_preserve_and_append_session_history(core, monkeypatch):
+    from types import SimpleNamespace
+    from test_v2 import voice as _unused  # noqa: F401
+
+    voice = load_module("test_vision_history_voice", ROOT / "runtime/shared/voice.py")
+    seen_history = []
+    replies = iter([
+        {"route": "vision_online", "answer": "看起来是“原木纯品”牌纸巾。", "expression": "neutral"},
+        {"route": "online", "answer": "这通常是产品系列名。", "expression": "neutral"},
+        {"route": "vision_error", "answer": "我刚才没看清楚，请稍后再试一下。", "expression": "confused"},
+        {"route": "online", "answer": "好的，还是刚才那包纸巾。", "expression": "neutral"},
+    ])
+
+    def fake_core(message, previous, emotion, history):
+        seen_history.append((previous, list(history or [])))
+        return next(replies)
+
+    monkeypatch.setattr(voice, "ask_core", fake_core)
+    monkeypatch.setattr(voice, "speak_pausing_input", lambda *a, **k: None)
+    display = SimpleNamespace(set_state=lambda *a, **k: None)
+    session = {}
+
+    assert voice.handle_conversation_turn(None, "看看你面前的纸巾是什么牌子的。", None, display, session)
+    assert voice.handle_conversation_turn(None, "原木纯品牌是哪一个牌子？", None, display, session)
+    assert voice.handle_conversation_turn(None, "再看看上面写着什么", None, display, session)
+    assert voice.handle_conversation_turn(None, "那包纸巾多少钱", None, display, session)
+
+    # Turn 2 must receive the vision turn from Turn 1
+    assert seen_history[1][0] == {
+        "question": "看看你面前的纸巾是什么牌子的。",
+        "answer": "看起来是“原木纯品”牌纸巾。",
+    }
+    assert len(seen_history[1][1]) == 1
+    # Turn 4 must still have Turns 1-2 after a transient vision_error on Turn 3
+    assert len(seen_history[3][1]) == 2
+    assert seen_history[3][1][0]["question"] == "看看你面前的纸巾是什么牌子的。"
 
 
 def test_look_at_action_still_takes_precedence_over_vision(core, monkeypatch):
@@ -263,6 +338,7 @@ def test_llm_multimodal_anthropic_provider_chat_and_dialogue(core, monkeypatch):
     assert vqa.route == "online"
     assert vqa.answer == "桌上有一台笔记本电脑。"
     assert seen["url"] == "https://placeholder.invalid/v1/messages"
+    assert "top_p" not in seen["payload"]
     user_content = seen["payload"]["messages"][-1]["content"]
     assert user_content[0] == {"type": "text", "text": "看看前面有什么"}
     assert user_content[1] == {

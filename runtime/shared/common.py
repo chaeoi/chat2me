@@ -107,7 +107,7 @@ def matches_session_end(text: str, phrases: tuple[str, ...] | list[str]) -> bool
     if not endings:
         return False
     choices = "|".join(re.escape(phrase) for phrase in sorted(endings, key=len, reverse=True))
-    prefix = r"(?:(?:先到这里|好吧|好的|那就|那|请你|请您|请|你|您|直接|先|现在))*"
+    prefix = r"(?:(?:先到这里|好吧|好的|行吧|行了|好了|好|那就|那|请你|请您|请|你|您|直接|先|现在))*"
     return bool(re.fullmatch(prefix + "(?:" + choices + r")[吧啦了啊呀]?", normalized))
 
 

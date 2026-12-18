@@ -83,6 +83,8 @@ ASR_NOISE_CALIBRATION_SECONDS = env_float("ASR_NOISE_CALIBRATION_SECONDS")
 ASR_NOISE_GATE_PERCENTILE = env_float("ASR_NOISE_GATE_PERCENTILE")
 ASR_NOISE_GATE_RATIO = env_float("ASR_NOISE_GATE_RATIO")
 ASR_NOISE_GATE_OFFSET = env_float("ASR_NOISE_GATE_OFFSET")
+ASR_NOISE_GATE_MAX_FLOOR = env_float("ASR_NOISE_GATE_MAX_FLOOR", 0.025)
+ASR_NOISE_GATE_HANGOVER_CHUNKS = env_int("ASR_NOISE_GATE_HANGOVER_CHUNKS", 2)
 ASR_PREROLL_SECONDS = env_float("ASR_PREROLL_SECONDS")
 RESPEAKER_VAD_GATE_ENABLED = env_bool("RESPEAKER_VAD_GATE_ENABLED")
 MELOTTS_LANGUAGE = "ZH_MIX_EN"
@@ -1056,23 +1058,47 @@ def read_voice_activity_state(
     }
 
 
-def calibrate_asr_noise(audio: Any, frames: int) -> tuple[float, list[tuple[np.ndarray, float]]]:
-    chunks: list[tuple[np.ndarray, float]] = []
+def calibrate_asr_noise(
+    audio: Any,
+    frames: int,
+    voice_activity_probe: Callable[[], VoiceActivityState | bool | None] | None = None,
+) -> tuple[float, list[tuple[np.ndarray, float, bool, bool]]]:
+    chunks: list[tuple[np.ndarray, float, bool, bool]] = []
     if not ASR_NOISE_GATE_ENABLED or ASR_NOISE_CALIBRATION_SECONDS <= 0:
         return SPEECH_RMS_THRESHOLD, chunks
 
     deadline = time.monotonic() + ASR_NOISE_CALIBRATION_SECONDS
     while time.monotonic() < deadline:
         samples = read_mono(audio, frames)
-        chunks.append((samples.copy(), audio_rms(samples)))
+        rms = audio_rms(samples)
+        activity_state = read_voice_activity_state(voice_activity_probe)
+        vad_active = bool(activity_state["voice_activity"])
+        speech_detected = bool(activity_state["speech_detected"])
+        chunks.append((samples.copy(), rms, vad_active, speech_detected))
 
     if not chunks:
         return SPEECH_RMS_THRESHOLD, chunks
 
     percentile = min(max(ASR_NOISE_GATE_PERCENTILE, 0.0), 100.0)
-    noise_floor = float(np.percentile([rms for _, rms in chunks], percentile))
-    threshold = max(SPEECH_RMS_THRESHOLD, noise_floor * (1.0 + ASR_NOISE_GATE_RATIO) + ASR_NOISE_GATE_OFFSET)
-    log(f"asr noise gate: floor={noise_floor:.4f} threshold={threshold:.4f}")
+    max_floor = max(SPEECH_RMS_THRESHOLD, ASR_NOISE_GATE_MAX_FLOOR)
+    # Exclude chunks where the user is already speaking or post-wake audio exceeds
+    # plausible room ambient noise, so speech right after wake cannot inflate the gate.
+    quiet_rms = [
+        rms for _, rms, vad_active, speech_detected in chunks
+        if not vad_active and not speech_detected and rms <= max_floor
+    ]
+    if quiet_rms:
+        noise_floor = min(max_floor, float(np.percentile(quiet_rms, percentile)))
+        threshold = max(SPEECH_RMS_THRESHOLD, noise_floor * (1.0 + ASR_NOISE_GATE_RATIO) + ASR_NOISE_GATE_OFFSET)
+        log(f"asr noise gate: floor={noise_floor:.4f} threshold={threshold:.4f}")
+        return threshold, chunks
+
+    raw_floor = float(np.percentile([rms for _, rms, _, _ in chunks], percentile))
+    threshold = max(SPEECH_RMS_THRESHOLD, SPEECH_RMS_THRESHOLD * (1.0 + ASR_NOISE_GATE_RATIO) + ASR_NOISE_GATE_OFFSET)
+    log(
+        f"asr noise gate: speech/loud calibration ignored (raw_floor={raw_floor:.4f}); "
+        f"using baseline threshold={threshold:.4f}"
+    )
     return threshold, chunks
 
 
@@ -1092,6 +1118,7 @@ def listen_command(
     vad_active_chunks = 0
     speech_detected_chunks = 0
     last_active_elapsed: float | None = None
+    hangover_remaining = 0
     preroll_chunks = max(1, int(max(ASR_PREROLL_SECONDS, CHUNK_SECONDS) / CHUNK_SECONDS))
     pre_roll: deque[tuple[np.ndarray, float]] = deque(maxlen=preroll_chunks)
 
@@ -1101,12 +1128,27 @@ def listen_command(
         drain_audio(audio, POST_BEEP_DRAIN_SECONDS)
     log("listening for command")
     started = time.monotonic()
-    gate_threshold, calibration_chunks = calibrate_asr_noise(audio, chunk)
-    for samples, rms in calibration_chunks:
+    gate_threshold, calibration_chunks = calibrate_asr_noise(
+        audio, chunk, voice_activity_probe=voice_activity_probe
+    )
+    use_vad_for_calibration = RESPEAKER_VAD_GATE_ENABLED and voice_activity_probe is not None
+    calibration_active = False
+    for samples, rms, vad_active, speech_detected in calibration_chunks:
         max_rms = max(max_rms, rms)
+        rms_active = rms >= gate_threshold
+        if rms_active:
+            rms_active_chunks += 1
+        if vad_active:
+            vad_active_chunks += 1
+        if speech_detected:
+            speech_detected_chunks += 1
+        if (vad_active or speech_detected) if use_vad_for_calibration else rms_active:
+            calibration_active = True
         pre_roll.append((samples, rms))
-    if ASR_NOISE_GATE_ENABLED and pre_roll and max(rms for _, rms in pre_roll) >= gate_threshold:
+    if ASR_NOISE_GATE_ENABLED and pre_roll and calibration_active:
         speech_started = True
+        last_active_elapsed = time.monotonic() - started
+        hangover_remaining = max(0, ASR_NOISE_GATE_HANGOVER_CHUNKS)
         for samples, _ in pre_roll:
             last_text = feed_asr(recognizer, stream, samples, last_text)
         pre_roll.clear()
@@ -1132,11 +1174,19 @@ def listen_command(
                 pre_roll.append((samples.copy(), rms))
                 if active:
                     speech_started = True
+                    hangover_remaining = max(0, ASR_NOISE_GATE_HANGOVER_CHUNKS)
                     for buffered_samples, _ in pre_roll:
                         last_text = feed_asr(recognizer, stream, buffered_samples, last_text)
                     pre_roll.clear()
             else:
-                gated_samples = samples if active else np.zeros_like(samples)
+                if active:
+                    hangover_remaining = max(0, ASR_NOISE_GATE_HANGOVER_CHUNKS)
+                    gated_samples = samples
+                elif hangover_remaining > 0:
+                    hangover_remaining -= 1
+                    gated_samples = samples
+                else:
+                    gated_samples = np.zeros_like(samples)
                 last_text = feed_asr(recognizer, stream, gated_samples, last_text)
         else:
             if rms >= SPEECH_RMS_THRESHOLD:
@@ -1233,12 +1283,24 @@ def handle_conversation_turn(
         return False
 
     speech_answer = spoken_text(answer)
-    if route in {"local", "online", "fixed_qa", "fixed_qa_intent"} and not core_result.get("action"):
+    if (
+        route in {"local", "online", "vision", "vision_online", "vision_local", "fixed_qa", "fixed_qa_intent"}
+        and not core_result.get("action")
+    ):
         # Keep only replies that passed the output filters and were selected for speech.
         turn = {"question": command[:180], "answer": speech_answer[:400]}
         session["previous"] = turn
         session["history"] = [*session.get("history", []), turn][-8:]
-    elif route not in {"repeat", "continue", "clarification"}:
+    elif route not in {
+        "repeat",
+        "continue",
+        "clarification",
+        "greeting",
+        "direction",
+        "direction_intent",
+        "vision_unavailable",
+        "vision_error",
+    }:
         session.clear()
     log(f"answer: {answer}")
     if speech_answer != answer:

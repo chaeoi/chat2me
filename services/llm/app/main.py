@@ -148,7 +148,9 @@ class LLMConfigError(Exception):
 
 
 class LLMResponseError(Exception):
-    pass
+    def __init__(self, message: str, *, reason: str = "invalid_response") -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -393,12 +395,12 @@ def response_json(response: httpx.Response) -> dict[str, Any]:
             try:
                 event = json.loads(payload)
             except ValueError:
-                raise LLMResponseError("Malformed response stream") from None
+                raise LLMResponseError("Malformed response stream", reason="malformed_stream") from None
             if not isinstance(event, dict):
-                raise LLMResponseError("Invalid response event")
+                raise LLMResponseError("Invalid response event", reason="invalid_event")
             kind = event.get("type")
             if kind in {"error", "response.failed", "response.incomplete"}:
-                raise LLMResponseError("Online generation failed")
+                raise LLMResponseError("Online generation failed", reason="stream_failed")
             if kind == "response.output_text.delta" and isinstance(event.get("delta"), str):
                 deltas.append(event["delta"])
             if kind == "response.completed":
@@ -407,10 +409,10 @@ def response_json(response: httpx.Response) -> dict[str, Any]:
                     data.setdefault("output_text", "".join(deltas))
                 break
         if data is None:
-            raise LLMResponseError("Incomplete response stream")
+            raise LLMResponseError("Incomplete response stream", reason="incomplete_stream")
     if (not isinstance(data, dict) or data.get("error") or data.get("type") == "error"
             or data.get("status") in {"failed", "incomplete"}):
-        raise LLMResponseError("Invalid response")
+        raise LLMResponseError("Invalid response", reason="api_error")
     return data
 
 
@@ -453,7 +455,11 @@ async def call_ollama_with_options(
         payload["keep_alive"] = OLLAMA_KEEP_ALIVE
     timeout = httpx.Timeout(connect=LLM_CONNECT_TIMEOUT_SECONDS, read=timeout_seconds, write=10.0, pool=5.0)
     response = await HTTP.request("POST", f"{OLLAMA_BASE_URL}/api/chat", json=payload, timeout=timeout)
-    response.raise_for_status()
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError:
+        log(f"local Ollama request failed: model={model} status=http_{response.status_code}", level="warning")
+        raise
     data = response.json()
     message_data = data.get("message") or {}
     answer = message_data.get("content") or data.get("response") or ""
@@ -512,7 +518,6 @@ async def call_online_llm(
             "max_tokens": LLM_MAX_TOKENS,
             "messages": anthropic_messages(message, images=clean_images, history=history),
             "temperature": LLM_TEMPERATURE,
-            "top_p": LLM_TOP_P,
             "stream": False,
         }
         prompt = anthropic_system_prompt(system_prompt, schema)
@@ -561,10 +566,12 @@ async def call_online_llm(
     try:
         answer = strip_thinking(extract_online_answer(response_json(response)))
     except (ValueError, AttributeError, TypeError, IndexError, KeyError):
-        raise LLMResponseError("Invalid online answer") from None
+        raise LLMResponseError("Invalid online answer", reason="extract_failed") from None
     private = (online_api_key(), urlsplit(LLM_BASE_URL).hostname)
-    if not answer or any(value and value.casefold() in answer.casefold() for value in private):
-        raise LLMResponseError("Unusable online answer")
+    if not answer:
+        raise LLMResponseError("Unusable online answer", reason="empty_answer")
+    if any(value and value.casefold() in answer.casefold() for value in private):
+        raise LLMResponseError("Unusable online answer", reason="private_leak")
     return answer
 
 
@@ -580,6 +587,12 @@ def fallback_status(exc: Exception) -> str:
     if isinstance(exc, LLMResponseError):
         return "invalid_response"
     return "request_failed"
+
+
+def fallback_log_label(exc: Exception, status: str) -> str:
+    if isinstance(exc, LLMResponseError) and exc.reason and exc.reason != status:
+        return f"{status}:{exc.reason}"
+    return status
 
 
 async def call_local_result(
@@ -626,7 +639,7 @@ async def call_llm(
             return await call_online_result(message, system_prompt, images=images, history=history)
         except ONLINE_FAILURES as exc:
             status = fallback_status(exc)
-            log(f"online LLM unavailable ({status}), using local model", level="warning")
+            log(f"online LLM unavailable ({fallback_log_label(exc, status)}), using local model", level="warning")
             return await call_local_result(
                 message,
                 system_prompt=system_prompt,
@@ -804,6 +817,29 @@ def strip_json_fence(text: str) -> str:
     return cleaned.strip()
 
 
+def extract_json_dict(text: str) -> tuple[dict[str, Any] | None, str, bool]:
+    cleaned = strip_json_fence(text)
+    if not cleaned:
+        return None, "", False
+    try:
+        data = json.loads(cleaned)
+        if isinstance(data, dict):
+            return data, cleaned, True
+    except ValueError:
+        pass
+    decoder = json.JSONDecoder()
+    for index, char in enumerate(cleaned):
+        if char != "{":
+            continue
+        try:
+            data, _ = decoder.raw_decode(cleaned, index)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            return data, cleaned, False
+    return None, cleaned, False
+
+
 @app.post("/dialogue", response_model=IntentResponse)
 async def dialogue(request: DialogueRequest) -> IntentResponse:
     online = provider_is_online() and LLM_RESPONSES_DIALOGUE and online_supports_structured_dialogue()
@@ -832,23 +868,36 @@ async def dialogue(request: DialogueRequest) -> IntentResponse:
             {"role": "assistant", "content": turn.answer},
         )]
         try:
-            content = strip_json_fence(
-                await call_online_llm(request.message, request.system_prompt, history=history, schema=schema)
-            )
-            try:
-                data = json.loads(content)
-            except ValueError:
-                raise LLMResponseError("Invalid dialogue") from None
-            if (not isinstance(data, dict) or data.get("route") not in schema["properties"]["route"]["enum"]
-                    or data.get("tone") not in schema["properties"]["tone"]["enum"]
-                    or not isinstance(data.get("answer"), str)
-                    or (data["route"] == "chat" and not data["answer"].strip())):
-                raise LLMResponseError("Invalid dialogue")
+            raw_content = await call_online_llm(request.message, request.system_prompt, history=history, schema=schema)
+            data, cleaned, exact_json = extract_json_dict(raw_content)
+            if data is None:
+                raise LLMResponseError("Invalid dialogue", reason="invalid_json")
+            route = data.get("route")
+            if route not in schema["properties"]["route"]["enum"]:
+                raise LLMResponseError("Invalid dialogue", reason="invalid_route")
+            raw_tone = data.get("tone")
+            tone_valid = raw_tone in schema["properties"]["tone"]["enum"]
+            tone = raw_tone if tone_valid else "neutral"
+            raw_answer = data.get("answer")
+            answer_normalized = False
+            if raw_answer is None and route != "chat":
+                raw_answer = ""
+                answer_normalized = True
+            if not isinstance(raw_answer, str) or (route == "chat" and not raw_answer.strip()):
+                raise LLMResponseError("Invalid dialogue", reason="empty_chat_answer")
+            if exact_json and tone_valid and not answer_normalized:
+                content = cleaned
+            else:
+                content = json.dumps(
+                    {"route": route, "tone": tone, "answer": raw_answer},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
             return IntentResponse(content=content, route="online", model=LLM_MODEL, online_status="ok",
                                   latency_ms=int((time.perf_counter() - started) * 1000))
         except ONLINE_FAILURES as exc:
             status = fallback_status(exc)
-            log(f"online dialogue unavailable ({status}), using local model", level="warning")
+            log(f"online dialogue unavailable ({fallback_log_label(exc, status)}), using local model", level="warning")
     message = request.message
     if request.history:
         prior = request.history[-1]
