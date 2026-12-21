@@ -25,7 +25,7 @@ def test_explicit_exit_ignores_previous_question(core, monkeypatch, message):
         pytest.fail("explicit exit must not depend on the model")
 
     monkeypatch.setattr(core, "single_pass", unwanted)
-    req = core.ChatRequest(message=message, previous={"question": "你是谁？", "answer": "我是小银。"})
+    req = core.ChatRequest(message=message, previous={"question": "你是谁？", "answer": "我是小江。"})
     response = run(core.chat(req, BackgroundTasks()))
     assert response.route == "session_end"
     assert response.action is None
@@ -408,7 +408,7 @@ def test_asr_ambient_room_noise_after_vad_stops_does_not_stall_until_10s_timeout
     assert cursor["now"] < 3.5
 
 
-@pytest.mark.parametrize("message", ["你好", "你好啊", "你好呀", "小银你好", "早上好小银", "晚上好小云", "hi小银"])
+@pytest.mark.parametrize("message", ["你好", "你好啊", "你好呀", "小江你好", "早上好小江", "晚上好启江机器人", "hi小江"])
 def test_greetings_are_valid_and_route_to_greeting(core, message):
     assert not core.is_invalid_input(message)
     res = run(core.chat(core.ChatRequest(message=message), BackgroundTasks()))
@@ -494,8 +494,9 @@ def test_polite_and_past_unexecuted_action_claims_filtered(core, text):
 
 
 @pytest.mark.parametrize("message,expected_id", [
-    ("小银给我点个头吧", "nod"),
-    ("小云给我点个头吧", "nod"),
+    ("小江给我点个头吧", "nod"),
+    ("小江同学给我点个头吧", "nod"),
+    ("启江机器人，你是谁", "robot_name"),
     ("那个，江淮实验室在哪", "center_location"),
     ("呃，能不能联网", "network_status"),
     ("江淮实验室在哪个城市？", "center_location"),
@@ -508,7 +509,7 @@ def test_colloquial_and_filler_prefixed_fixed_qa_matches(core, message, expected
     assert matched is not None and matched[0] == expected_id
 
 
-@pytest.mark.parametrize("message", ["别退下呀", "你别走啊", "小银不要退出对话", "别走啦继续聊"])
+@pytest.mark.parametrize("message", ["别退下呀", "你别走啊", "小江不要退出对话", "别走啦继续聊"])
 def test_continue_route_handles_particles_and_tails(core, message):
     res = run(core.chat(core.ChatRequest(message=message), BackgroundTasks()))
     assert res.route == "continue"
@@ -516,9 +517,72 @@ def test_continue_route_handles_particles_and_tails(core, message):
 
 @pytest.mark.parametrize("message", ["再说一次", "没听清，再说一遍", "刚才说什么，再说一遍"])
 def test_repeat_route_handles_colloquial_requests(core, message):
-    prev = core.Turn(question="你好", answer="我是启江二十二号机器人小银。")
+    prev = core.Turn(question="你好", answer="我是启江机器人小江。")
     res = run(core.chat(core.ChatRequest(message=message, previous=prev), BackgroundTasks()))
-    assert res.route == "repeat" and "小银" in res.answer
+    assert res.route == "repeat" and "小江" in res.answer
+
+
+def test_robot_identity_uses_qijiang_xiaojiang_without_legacy_name(core):
+    for q in ("你是谁", "介绍一下你自己", "启江机器人你叫啥名"):
+        res = run(core.chat(core.ChatRequest(message=q), BackgroundTasks()))
+        assert res.route == "fixed_qa"
+        assert "启江机器人小江" in res.answer
+        assert "小银" not in res.answer
+        assert "二十二号" not in res.answer
+
+
+@pytest.mark.parametrize("message", ["배참입니다.", "간이고왕사한워.", "이찮한필또한怎요.", "あああ", "おはよう"])
+def test_foreign_script_asr_noise_triggers_chinese_clarification(core, message):
+    res = run(core.chat(core.ChatRequest(message=message), BackgroundTasks()))
+    assert res.route == "clarification"
+    assert res.expression == "confused"
+    assert "没听清" in res.answer
+
+
+@pytest.mark.parametrize("message", ["你好", "What is ROS 2?", "こんにちは是什么意思呀？"])
+def test_valid_zh_en_or_meta_question_not_treated_as_foreign_asr_noise(core, message):
+    assert not core.is_foreign_asr_noise(message)
+
+
+@pytest.mark.parametrize("message", ["我在你左边吗", "我在你后面吗", "听得出我从哪边说话吗", "我是在你左前方还是右前方"])
+def test_extended_direction_queries_never_trigger_vision(core, monkeypatch, message):
+    monkeypatch.setattr(core, "VISION_ENABLED", True)
+    assert not core.is_explicit_vision_request(message)
+    assert not core.can_model_use_vision(message)
+
+
+@pytest.mark.parametrize("message", ["小江的实验室在哪里？", "启江机器人隶属哪个实验室？"])
+def test_own_robot_lab_subject_matches_center_fixed_qa(core, message):
+    assert core.fixed_qa_subject_matches("center_location", core.ChatRequest(message=message))
+
+
+@pytest.mark.parametrize("message", ["Don't exit.", "Do not leave", "别关闭对话小江"])
+def test_english_and_trailing_name_continue_routes(core, message):
+    res = run(core.chat(core.ChatRequest(message=message), BackgroundTasks()))
+    assert res.route == "continue"
+
+
+def test_clean_spoken_answer_strips_html_codeblocks_and_stage_directions(core):
+    assert core.clean_spoken_answer("<b>合肥天气</b><br>多云") == "合肥天气 多云"
+    assert core.clean_spoken_answer("```python\nprint('hi')\n```\n这是示例代码。") == "这是示例代码。"
+    cleaned = core.clean_spoken_answer("（微笑）你好呀！(点头) 今天过得怎么样？")
+    assert "微笑" not in cleaned and "点头" not in cleaned and "你好呀" in cleaned
+
+
+def test_batch2_security_exit_vision_and_homophone_regressions(core):
+    assert not core.is_plausible_blocked_request("如何防止内部数据泄露？")
+    assert not core.can_model_end_session("我刚才没叫你退下")
+    assert not core.can_model_end_session("算了，换一首诗吧")
+    assert not core.is_explicit_vision_request("看看这个算法复杂度对不对")
+    assert core.is_explicit_vision_request("小江帮我看看我举了几根手指")
+    assert core.is_explicit_vision_request("屏幕上显示的是什么字")
+    assert core.match_fixed_qa("请将机器人给我点个头")[0] == "nod"
+    assert core.match_fixed_qa("交淮实验室在哪里")[0] == "center_location"
+    res = run(core.chat(core.ChatRequest(message="小佳同学，晚上好"), BackgroundTasks()))
+    assert res.route == "greeting"
+    assert core.is_invalid_input("emmm")
+    assert core.is_invalid_input("……")
+
 
 
 def test_negative_feedback_with_intervening_adverb_sets_confused_expression(core):

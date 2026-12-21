@@ -22,7 +22,7 @@ def test_nod_capability_and_command_share_one_entry(core):
 
 def test_chat_receives_identity_and_facts_without_action_replies(core, monkeypatch):
     monkeypatch.setattr(core, "profile", lambda: {
-        "robot": {"persona": "你是小银"},
+        "robot": {"persona": "你是启江机器人小江"},
         "fixed_facts": ["你隶属江淮实验室"],
         "fixed_qa": [
             {"answer": "我是机器人"},
@@ -31,7 +31,7 @@ def test_chat_receives_identity_and_facts_without_action_replies(core, monkeypat
         "system_prompt": "通常回答100到150字",
     })
     prompt = core.build_chat_prompt()
-    for text in ["你是小银", "你隶属江淮实验室", "我是机器人", "通常回答100到150字"]:
+    for text in ["你是启江机器人小江", "你隶属江淮实验室", "我是机器人", "通常回答100到150字"]:
         assert text in prompt
     assert "不要放进资料" not in prompt
 
@@ -76,7 +76,7 @@ def test_only_intent_requests_constrain_ollama_output(llm, monkeypatch):
     assert requests[-1]["options"]["num_ctx"] == llm.INTENT_NUM_CTX
     assert requests[-1]["options"]["num_predict"] == llm.INTENT_MAX_TOKENS
 
-    run(llm.call_ollama("讲个笑话", "test-model", "你是小银"))
+    run(llm.call_ollama("讲个笑话", "test-model", "你是启江机器人小江"))
     assert "format" not in requests[-1]
     assert requests[-1]["options"]["num_predict"] == llm.LLM_MAX_TOKENS
-    assert requests[-1]["messages"][0] == {"role": "system", "content": "你是小银"}
+    assert requests[-1]["messages"][0] == {"role": "system", "content": "你是启江机器人小江"}

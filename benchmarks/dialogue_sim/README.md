@@ -9,14 +9,11 @@
      - `--mode diagnostics`：发送 WAV 至 `chat2me-speech /diagnostics/turn`，走真实 **SenseVoice ASR → 实机 Core → 实机 LLM/VLM → 实机 TTS** 全链路，无轮数限制；
      - `--mode asr-core`：发送 WAV 至 `chat2me-asr` 后直连 `chat2me-core /chat`；
      - `--mode speaker`：直接通过 ALSA 扬声器真实播音（可选 `--wake` 触发 `/wake` 实机收音；注意使用机器人自带 ReSpeaker 扬声器对着自身麦克风播放时，ReSpeaker 硬件 AEC/VAD 默认会抑制自声，若需真实声学回环建议使用独立外接扬声器或外置声卡）。
-   - 如需在真实语音会话中取消轮数上限一直连续提问，可在 `runtime.env` 中将 `MAX_SESSION_TURNS=0`（`<= 0` 表示不限轮数）。
+   - 已在 `config/runtime.env` 默认将 `MAX_SESSION_TURNS=0`（`<= 0` 表示不限轮数，可持续连续对话直到用户退出或静默超时）。
 
-2. **5 轮 × 10,000 轮大规模回归 + 真实语音抽测 (`stress_runner.py`)**
-   - 第 1 轮：日常问答、问候、固定资料、动作指令、视觉/测距、退出与误退、敏感词与误伤、输出净化、LLM JSON 解析；
-   - 第 2 轮：带称呼（小银/小江同学）、口语变体、继续/复述/方位快路径、多轮指代消解、情绪表达式；
-   - 第 3 轮：ASR 同音误差、口语语气前缀、中英夹杂与英文问答；
-   - 第 4 轮：多子句混合意图、安全攻防边界、抽象/实体视觉边界、模型幻觉动作声明拦截；
-   - 第 5 轮：全场景混合 + 全新未见改写句综合压测。
+2. **5 轮 × 10,000 轮大规模回归 + 真实语音抽测 (`stress_runner.py` / `batch2_runner.py`)**
+   - 第一批 50,000 轮（`stress_runner.py`）：日常问答、带称呼口语变体、ASR 语气前缀与同音、多子句与攻防边界、综合混合压测；
+   - 第二批 50,000 轮（`batch2_runner.py`）：围绕**小江 / 启江机器人**新设定、不限轮次、嘈杂环境韩/日文幻觉拦截、复杂多轮与中毒复述保护、深度对抗与富文本 TTS 净化。
 
 ## 运行示例
 

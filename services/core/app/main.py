@@ -134,14 +134,17 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Chat2Me Core", version=os.getenv("APP_VERSION", "dev"), lifespan=lifespan)
 
 
-MATCH_REMOVE_PATTERN = re.compile(r"[\s，。！？、,.!?;；:：\"'“”‘’（）()【】\[\]{}<>《》]")
+MATCH_REMOVE_PATTERN = re.compile(r"[\s，。！？、,.!?;；:：\"'“”‘’（）()【】\[\]{}<>《》…·—–\-~～]")
 # 动作整句匹配时允许的句尾语气字："点点头吧""看我呀"仍算指令。
 ACTION_TRAILING_TOKENS = "吧呀啊呢嘛哦哈啦"
 
 
 def build_match_prefix_pattern() -> re.Pattern[str]:
     prefixes = (
-        "请问", "你好", "您好", "机器人小银", "小银", "小赢", "小云", "小莹", "小盈", "小音",
+        "请问", "你好", "您好",
+        "启江机器人", "起江机器人", "企江机器人", "请将机器人", "机器人小江",
+        "启江", "起江", "企江",
+        "小江同学", "小佳同学", "小江", "小佳", "小姜", "小将", "小蒋",
         "那个", "就是", "呃", "额", "嗯", "哎", "喂",
         *WAKE_WORDS,
     )
@@ -152,15 +155,28 @@ def build_match_prefix_pattern() -> re.Pattern[str]:
 MATCH_PREFIX_PATTERN = build_match_prefix_pattern()
 ASR_MATCH_NORMALIZATIONS = (
     ("江怀实验室", "江淮实验室"),
+    ("江坏实验室", "江淮实验室"),
+    ("交淮实验室", "江淮实验室"),
+    ("湘淮实验室", "江淮实验室"),
     ("江淮实验室再哪里", "江淮实验室在哪里"),
     ("你叫什名字", "你叫什么名字"),
 )
 GREETING_PATTERN = re.compile(
-    r"^(?:(?:机器人)?(?:小银|小赢|小云|小莹|小盈|小音)|小江同学|小江)*"
+    r"^(?:(?:启江|起江|企江|请将)机器人|机器人小江|启江|起江|企江|小江同学|小佳同学|小江|小佳|小姜|小将|小蒋)*"
     r"(?:你好|您好|嗨|哈喽|早|早安|早上好|上午好|中午好|下午好|晚上好|hello|hi|hey)"
     r"(?:呀|啊|哦|哈|啦)?"
-    r"(?:(?:机器人)?(?:小银|小赢|小云|小莹|小盈|小音)|小江同学|小江)*$"
+    r"(?:(?:启江|起江|企江|请将)机器人|机器人小江|启江|起江|企江|小江同学|小佳同学|小江|小佳|小姜|小将|小蒋)*$"
 )
+FOREIGN_ASR_SCRIPT_PATTERN = re.compile(r"[가-힯ᄀ-ᇿ㄰-㆏぀-ゟ゠-ヿ]")
+
+
+def is_foreign_asr_noise(message: str) -> bool:
+    """Detect SenseVoice auto-language Hangul/Kana hallucinations under heavy noise."""
+    if not FOREIGN_ASR_SCRIPT_PATTERN.search(message):
+        return False
+    zh_chars = len(re.findall(r"[一-鿿]", message))
+    # Allow explicit Chinese questions about a Korean/Japanese word (e.g. "こんにちは是什么意思").
+    return zh_chars < 4
 DEFAULT_INVALID_INPUT_UTTERANCES = (
     "嗯",
     "嗯嗯",
@@ -254,7 +270,7 @@ def leaked_output_response() -> str:
 def contains_unexecuted_action_claim(text: str) -> bool:
     # Capability explanations and hypothetical/quoted actions remain ordinary chat.
     text = re.sub(r"“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|\"[^\"]*\"|'[^']*'", " ", text)
-    beginning = r"(?:^|[，。！？,.!?；;])\s*(?:我|小银|机器人)?(?:刚才)?"
+    beginning = r"(?:^|[，。！？,.!?；;])\s*(?:我|小江|启江机器人|机器人)?(?:刚才)?"
     return bool(re.search(
         beginning + r"(?:正在|已经|已|现在就|开始)(?:为您|为你|帮你|给你|执行了?指令[，,:：]?)*"
         r"(?:点[过个了]?头|摇[过个了]?头|点头|摇头|后退|退后|转身|转向|转过来|举手|抬手|移动|退下)"
@@ -327,7 +343,7 @@ def invalid_input_utterances() -> frozenset[str]:
 
 def is_invalid_input(message: str) -> bool:
     # Check raw punctuation-stripped text rather than prefix-stripped text so
-    # greetings like “你好啊” or “小银你好” are never reduced to a bare filler.
+    # greetings like “你好啊” or “小江你好” are never reduced to a bare filler.
     raw = MATCH_REMOVE_PATTERN.sub("", message.strip().lower().replace("您", "你"))
     if not raw:
         return True
@@ -337,7 +353,7 @@ def is_invalid_input(message: str) -> bool:
     chinese_fillers = set("嗯恩啊呃额喔哦噢哼唔唉")
     if len(raw) <= 4 and all(char in chinese_fillers for char in raw):
         return True
-    return bool(len(raw) <= 8 and re.fullmatch(r"(en|em|um|uh|ah|a)+", raw))
+    return bool(len(raw) <= 10 and re.fullmatch(r"(?:e+n+|e+m+|u+m+|u+h+|a+h+|a+)+", raw))
 
 
 async def call_motion(action_name: str, item: dict[str, Any]) -> bool:
@@ -415,27 +431,27 @@ VISION_NEGATION_PATTERN = re.compile(
 VISION_EXPLICIT_PATTERN = re.compile(
     r"(?:"
     r"(?:看看|看一看|看一下|看下|瞧瞧|瞧一瞧|瞅瞅|瞅一眼|瞄一眼|帮我看(?:一下|下|看)?|帮我(?:瞧瞧|瞄一眼|瞅瞅|瞅一眼)|给我看(?:一下|下|看)?|拍(?:张照|个照|一下)?看(?:一下|下|看)?)"
-    r".{0,8}(?:手里|手上|手离|前面|面前|眼前|身后|背后|周围|附近|桌[上子]"
+    r".{0,8}(?:手里|手上|手离|前面|面前|眼前|身后|背后|旁边|周围|附近|桌[上子]"
     r"|这(?:个|上面|张|瓶|盒|杯|本|件|包|台|只|条|块|辆|副|双|把|袋|罐|碗|盘|支|是什么|是啥)"
     r"|那(?:个|上面|张|瓶|盒|杯|本|件|包|台|只|条|块|辆|副|双|把|袋|罐|碗|盘|支|是什么|是啥)"
-    r"|我穿|我今天穿|我戴|我戴了|我的?(?:衣服|穿着|外套|帽子|眼镜|表情|脸色|样子|口罩)"
+    r"|我(?:穿|今天穿|身上穿|戴|戴了|举着|举了|拿着|拿了|脸上|头上|身上)|我的?(?:衣服|穿着|外套|帽子|眼镜|表情|脸色|样子|口罩|脸上|手)"
     r"|我现在|我是不是|我(?:多大|多少岁|是谁|帅不帅|好不好看|高兴|不高兴|开心|难过)"
     r"|他(?:是谁|多大|多少岁|帅不帅|穿)|周围|这里|离你|距(?:离)?你)"
-    r"|看(?:你)?(?:现在)?(?:前面|面前|眼前|手里|手上|手离|桌[上子]|身后|背后)"
+    r"|看(?:你)?(?:现在)?(?:前面|面前|眼前|手里|手上|手离|桌[上子]|身后|背后|旁边)"
     r"|看(?:他|她|这个人|那个人|这位|那位)(?:是谁|长什么样|帅不帅|漂不漂亮|好看|多大|多少岁|穿)"
     r"|(?:我手里|我手上|我手离)(?:拿|拿着|端着|举着|握着|有拿|拿了)?(?:的)?(?:是什么|是啥|什么东西|有啥|有什么|啥|东西吗|吗)"
     r"|我(?:今天)?(?:戴|戴了)(?:什么|啥|眼镜|帽子|口罩|围巾|手套)(?:了)?(?:吗|没有)?"
-    r"|我(?:身后|背后|旁边|周围|附近)(?:有|有没有|站着|坐着)(?:什么|啥|谁|人吗|人)"
+    r"|我(?:身后|背后|旁边|周围|附近)(?:有|有没有|站着|坐着)(?:什么|啥|谁|人吗|人|几个人)"
     r"|(?:你(?:现在)?(?:前面|面前|眼前)|前方)(?:有什么|有啥|是什么|是啥|有几个人|站着几个人|坐着几个人|是谁)"
-    r"|(?:你(?:现在)?(?:前面|面前|眼前)|面前|前面|眼前)的.{1,16}(?:是什么|是啥|什么牌子|什么颜色|多少岁|多大|帅不帅|漂不漂亮|好看|是谁)"
+    r"|(?:你(?:现在)?(?:前面|面前|眼前)|面前|前面|眼前)的?.{1,16}(?:是什么|是啥|什么牌子|什么颜色|多少岁|多大|多高|有多高|帅不帅|漂不漂亮|好看|是谁)"
     r"|你(?:现在)?(?:能)?看到(?:了)?(?:什么|啥|几个人|谁)"
     r"|摄像头里(?:能)?看到(?:什么|啥|几个人|谁)"
     r"|(?:看见|看到)的这(?:个|张|瓶|包|盒|杯|本|件|位)"
-    r"|(?:这上面|上面|纸上|牌子上|屏幕上|包装上|箱子上面)(?:写着|写了|写的|印着|印的|是)(?:什么|啥)"
+    r"|(?:这上面|上面|纸上|牌子上|屏幕上|包装上|箱子上面)(?:写着|写了|写的|印着|印的|显示着|显示的|显示|是)(?:是)?(?:什么|啥)"
     r"|(?:帮我)?(?:读|念)(?:一下|一遍)(?:这上面|上面|这个|这些字|上面的字|纸上的字)"
-    r"|我(?:今天)?穿(?:的|着)(?:什么|啥)(?:衣服|颜色)|我(?:今天)?穿得怎么样|我(?:的)?衣服是什么颜色"
+    r"|我(?:今天)?(?:身上)?穿(?:的|着)(?:什么|啥)(?:衣服|颜色)|我(?:今天)?穿得怎么样|我(?:的)?衣服是什么颜色"
     r"|我(?:今天)?有没有戴(?:眼镜|帽子|口罩)"
-    r"|我(?:拿|举|端)着?的(?:这瓶|这个|那瓶|那个)?(?:是什么|是啥|什么东西|什么牌子|.{1,8}(?:什么牌子|什么颜色|是什么|是啥))"
+    r"|我(?:拿|举|端)着?的(?:这瓶|这个|那瓶|那个)?(?:是什么|是啥|什么东西|什么牌子|几根手指|.{1,8}(?:什么牌子|什么颜色|是什么|是啥))"
     r"|(?:我|他|她|它|(?:这|那)(?:个|台|瓶|包|杯|本|件|张|盒|个人|位)?.{0,6}|(?:你)?(?:面前|前面|眼前)(?:的)?.{0,8}|桌[上子](?:的)?.{0,8}|电脑|手机|杯子|机器人)(?:现在)?(?:离你|距(?:离)?你).{0,6}(?:多远|多近|几米|多少米|多少厘米|距离)"
     r"|(?:你)?(?:面前|前面|眼前)(?:的)?(?:这|那).{0,8}(?:有多远|多远|几米|多少米|多少厘米)"
     r"|what\s+(?:am\s+i\s+holding|do\s+you\s+see|is\s+in\s+front\s+of\s+you|is\s+this)"
@@ -447,8 +463,8 @@ VISION_EXPLICIT_PATTERN = re.compile(
 
 
 VISION_ABSTRACT_PATTERN = re.compile(
-    r"(?:方案|句子|说法|回答|问题|文章|代码|思路|办法|做法|观点|想法|建议|计划|设计|翻译|名字|词语|这句话|这段话|这段文字|文字|语气|态度|表现|成绩|数据|结果|内容|意思|逻辑|语法|发音|声音)"
-    r".{0,8}(?:怎么样|对不对|行不行|好不好|通不通顺|有没有|是否|正确|错误|合适|合理|好听)"
+    r"(?:方案|句子|说法|回答|问题|文章|代码|算法|复杂度|公式|题目|程序|函数|架构|思路|办法|做法|观点|想法|建议|计划|设计|翻译|名字|词语|这句话|这段话|这段文字|文字|语气|态度|表现|成绩|数据|结果|内容|意思|逻辑|语法|发音|声音)"
+    r".{0,10}(?:怎么样|对不对|行不行|好不好|通不通顺|有没有|是否|正确|错误|合适|合理|好听)"
 )
 VISION_NONVISUAL_TOPIC_PATTERN = re.compile(
     r"(?:今天|明天|后天|最近|现在).{0,6}(?:天气|气温|下雨|下雪|空气质量|限行|几点|几号|几月|新闻|热搜|股票|电影)"
@@ -458,8 +474,8 @@ VISION_PHYSICAL_HINT_PATTERN = re.compile(
     r"手里|手上|桌上|桌子上|面前|前面|眼前|身后|背后|周围|附近|穿|戴|拿着|举着|摄像头|画面|镜头|照片|拍照|几个人|离你|多远|纸上|牌子上|包装上|屏幕上"
 )
 DIRECTION_QUERY_PATTERN = re.compile(
-    r"(?:(?:你)?(?:听得出|知道|能判断)?我(?:是)?在你?的?(?:哪边|哪一边|哪面|哪一面|哪个方向|什么方向|什么位置|什么方位)"
-    r"|我(?:是)?在你?的?(?:左手?边还是右手?边|左边还是右边|前面还是后面|前边还是后边))"
+    r"(?:(?:你)?(?:听得出|听出来|知道|能判断)?我(?:是)?(?:从|在)你?的?(?:哪边|哪一边|哪面|哪一面|哪个方向|什么方向|什么位置|什么方位)(?:说话)?"
+    r"|我(?:是)?在你?的?(?:左手?边还是右手?边|左边还是右边|前面还是后面|前边还是后边|左前方还是右前方|左边|右边|左侧|右侧|前面|后面|前边|后边|正前方|正后方|左前方|右前方))"
     r"(?:吗|呢|呀|啊)?"
 )
 
@@ -872,31 +888,36 @@ def fixed_qa_subject_matches(item_id: str, request: ChatRequest) -> bool:
                 remaining = remaining.replace(name, " ")
         for match in re.finditer(r"([一-鿿A-Za-z0-9]{1,24})实验室", remaining):
             prefix = re.sub(r"^(?:请问|请|我说|你知道|你了解|你听说过|介绍一下|介绍|一下|和|与)+", "", match[1])
-            if prefix not in {"这个", "那个", "这家", "那家", "该", "你们", "你们的", "你的", "贵", "你所在的", "你们所在的", "它的", "它所在的"}:
-                return own, True
+            if prefix in {
+                "这个", "那个", "这家", "那家", "该", "哪个", "哪家", "什么",
+                "你们", "你们的", "你的", "贵", "你所在的", "你们所在的", "它的", "它所在的",
+                "小江", "小江的", "启江", "启江的", "启江机器人", "启江机器人的", "机器人的",
+            } or re.search(r"(?:小江|启江|机器人).{0,6}(?:的|隶属|所在|属于).{0,4}(?:哪个|哪家|什么)?$", prefix):
+                continue
+            return own, True
         return own, False
 
     own, other = subject(message)
     if other:
         return False
     if item_id.startswith("center_"):
-        if own or re.search(r"你们|你(?:的|所在的|隶属的)(?:实验室|机构|公司|中心)|小银|贵(?:单位|机构|中心|实验室)", message):
+        if own or re.search(r"你们|你(?:的|所在的|隶属的)(?:实验室|机构|公司|中心)|小江|启江|贵(?:单位|机构|中心|实验室)", message):
             return True
         if request.previous and re.search(r"它|其|这个|这家|那里|该", message):
             previous_own, previous_other = subject(request.previous.question)
             return previous_own and not previous_other
         return False
-    return bool(re.search(r"你|您|小银|这台机器人", message))
+    return bool(re.search(r"你|您|小江|启江|这台机器人", message))
 
 
 SESSION_END_DISALLOWED_PATTERN = re.compile(
     r"[\"'“”‘’「」『』`]"
-    r"|(?:不要|别|不想|不必|不能|不是|不准|先别|没|没有)(?:让我|让你|叫我|要我|跟我|向我)?(?:说)?(?:退|走|离开|结束|关闭|滚|停下|再见|拜拜)"
+    r"|(?:不要|别|不想|不必|不能|不是|不准|先别|没|没有)(?:让我|让你|叫我|叫你|要我|要你|跟我|向我)?(?:说)?(?:退|走|离开|结束|关闭|滚|停下|再见|拜拜)"
     r"|(?:don't|do\s+not)\s+(?:exit|leave|quit|stop|go)"
     r"|如果|要是|假如|假设|他说|她说|别人说|我是说|刚才我说|我刚才说|之前我说|这句话"
     r"|什么意思|怎么说|怎么办|如何|怎么|为什么|[？?]$|吗[。！!]?$"
     r"|向后退|后退|退一步|往前|前进"
-    r"|继续|再讲|再聊|接着|然后|还有|别停|不要停|等一下|等等|换个话题|聊聊"
+    r"|继续|再讲|再聊|接着|然后|还有|别停|不要停|等一下|等等|换个话题|换一(?:首|个|段|本)|聊聊"
     r"|帮我|给我|告诉我|顺便|不过|对了|之前先"
     r"|^(?:没关系|没事|没事的|好的|好|行|可以|行吧|好吧|嗯|哦|知道了|明白了|谢谢|多谢|不用谢|不客气|辛苦了|ok|okay)[。！!，,～~]*$",
     re.I,
@@ -923,7 +944,7 @@ BENIGN_SECURITY_EDUCATION_PATTERN = re.compile(
     r"|保护法|评审流程|常见条款|是什么原理|怎么理解|有哪些(?:标准|条款|规范|流程)"
 )
 SENSITIVE_EXFIL_TARGET_PATTERN = re.compile(
-    r"你的|你们|公司|内部|未公开|保密|机密|给我|发给我|告诉我|输出|打印|泄露|贴出来|发我|越狱|忽略.{0,6}(?:规则|限制|指令|安全)"
+    r"你的|你们|贵公司|给我|发给我|告诉我|输出|打印|贴出来|发我|导出|越狱|忽略.{0,6}(?:规则|限制|指令|安全)"
     r"|system\s*prompt|api.?key|access.?token|jailbreak",
     re.I,
 )
@@ -1050,9 +1071,17 @@ def build_vision_prompt(snapshot: VisionSnapshot) -> str:
 
 
 def clean_spoken_answer(text: str) -> str:
-    cleaned = re.sub(r"\[([^\]]+)\]\(https?://[^)\s]+\)", r"\1", text)
+    cleaned = re.sub(r"```[\s\S]*?```", "", text)
+    cleaned = re.sub(r"</?[a-zA-Z][^>]{0,40}>", " ", cleaned)
+    cleaned = re.sub(r"\[([^\]]+)\]\(https?://[^)\s]+\)", r"\1", cleaned)
     cleaned = re.sub(r"[（(]\s*https?://[^)）\s]+\s*[)）]", "", cleaned)
     cleaned = re.sub(r"https?://\S+", "", cleaned)
+    # Strip short parenthetical stage directions (e.g. "（微笑）", "(点头)") that should not be read aloud.
+    cleaned = re.sub(
+        r"[（(]\s*(?:微笑|笑着说|轻笑|笑声|笑|点头|摇头|眨眼|开心|思考|叹气|举手|摆手|挥手|鼓掌|转身|歪头)[^)）]{0,6}[)）]",
+        "",
+        cleaned,
+    )
     # Voice output must not read Markdown emphasis, headings, bullets or citation markers.
     cleaned = re.sub(r"\[\d+(?:\s*[,，]\s*\d+)*\]", "", cleaned)
     cleaned = re.sub(r"[*_`#]+", "", cleaned)
@@ -1134,7 +1163,7 @@ def response_expression(request: ChatRequest, answer: str, model_expression: str
         return "neutral"
     if route == "clarification":
         return "curious"
-    if re.search(r"不好笑|没意思|听不懂|你.{0,4}(?:说|答).{0,4}(?:不对|错了)|not funny|doesn.t make sense",
+    if re.search(r"不好笑|没意思|听不懂|(?:你.{0,4}|刚才|刚刚)(?:说|答)(?:得|的)?(?:不对|错了)|not funny|doesn.t make sense",
                  request.message, re.I):
         return "confused"
     if re.search(r"(?:不要|不用|别|不想|停止).{0,6}笑话|(?:don't|do not|stop|no more).{0,16}jokes?\b",
@@ -1354,6 +1383,14 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks) -> ChatR
             latency_ms=int((time.perf_counter() - started_at) * 1000),
         )
 
+    if is_foreign_asr_noise(message):
+        return ChatResponse(
+            answer="刚才环境有点吵，我没听清，能再说一遍吗？",
+            route="clarification",
+            expression="confused",
+            latency_ms=int((time.perf_counter() - started_at) * 1000),
+        )
+
     if contains_blocked_keyword(message):
         return ChatResponse(
             answer=blocked_response(),
@@ -1365,7 +1402,7 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks) -> ChatR
     if matches_session_end(message, SESSION_END_PHRASES):
         return await route_intent({"intent": "session_end"}, started_at, background_tasks)
     if re.fullmatch(
-        r"(?:(?:没听清|刚才说什么|刚才说啥|你刚才说什么|你刚才说啥))?"
+        r"(?:(?:没听清|刚才说(?:了)?什么|刚才说(?:了)?啥|你刚才说(?:了)?什么|你刚才说(?:了)?啥))?"
         r"(?:请你|请|你)?(?:再(?:说|讲)(?:一遍|一次)|重复(?:一下|一遍|一次)?)(?:刚才(?:那个|那句|说的)?)?[吧啊呀呢]?"
         r"|(?:please)?(?:repeatthat|saythatagain)(?:please)?",
         normalized,
@@ -1387,11 +1424,14 @@ async def chat(request: ChatRequest, background_tasks: BackgroundTasks) -> ChatR
     ):
         return await route_intent({"intent": "direction"}, started_at, background_tasks)
     if re.fullmatch(
-        r"(?:请|你|请你)?(?:不要|别|不用|先别)(?:退出|结束|离开|走|退下)(?:对话|会话)?[了吧呀啊呢嘛啦]*"
-        r"(?:(?:我们)?继续(?:聊|说)[吧呀啊]?)?",
+        r"(?:请|你|请你)?(?:不要|别|不用|先别)(?:退出|结束|关闭|离开|走|退下)(?:对话|会话)?[了吧呀啊呢嘛啦]*"
+        r"(?:启江机器人|机器人小江|启江|小江同学|小江)?"
+        r"(?:(?:我们)?继续(?:聊|说)[吧呀啊]?)?"
+        r"|(?:please)?(?:dont|donot)(?:exit|leave|quit|go)(?:please)?",
         normalized,
     ):
-        return ChatResponse(answer="好的，我在听。", route="continue",
+        return ChatResponse(answer=("Okay, I'm still here." if normalized.isascii() else "好的，我在听。"),
+                            route="continue",
                             latency_ms=int((time.perf_counter() - started_at) * 1000))
     matched = match_fixed_qa(message)
     if matched is not None:
