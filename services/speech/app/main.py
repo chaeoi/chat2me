@@ -642,8 +642,11 @@ def run_session(recognizer, voice, display: SpeechState, beep_path: Path, audio_
         drain_audio(audio, POST_RESPONSE_DRAIN_SECONDS)
 
         session = {}
-        for turn in range(1, MAX_SESSION_TURNS + 1):
-            log(f"conversation turn {turn}/{MAX_SESSION_TURNS}")
+        turn = 0
+        while MAX_SESSION_TURNS <= 0 or turn < MAX_SESSION_TURNS:
+            turn += 1
+            limit = "unlimited" if MAX_SESSION_TURNS <= 0 else str(MAX_SESSION_TURNS)
+            log(f"conversation turn {turn}/{limit}")
             command = listen_command(
                 audio,
                 beep_path,
